@@ -5,6 +5,7 @@ import type {
   HostRequest,
   HostResponse,
 } from "./host-transport";
+import { deliverBinaryEvents } from "./ui-frames";
 
 type GatewayMessage =
   | ({ type: "connected" } & HostConnection["info"])
@@ -23,6 +24,7 @@ export function connectWebHost(
   const url = new URL("/api/host", window.location.href);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(url);
+  socket.binaryType = "arraybuffer";
   const pending = new Map<number, {
     resolve: (value: HostResponse | null) => void;
     reject: (error: unknown) => void;
@@ -54,22 +56,45 @@ export function connectWebHost(
       }
     }
 
-    function send(type: "request" | "notify", request: HostRequest): Promise<HostResponse | null> {
+    function writable(): { code: string; message: string; retryable: boolean } | null {
+      if (socket.readyState !== WebSocket.OPEN || closed) {
+        return { code: "disconnected", message: "Web connection closed", retryable: true };
+      }
+      if (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
+        close("Web connection send buffer full");
+        return { code: "disconnected", message: "Web connection send buffer full", retryable: true };
+      }
+      return null;
+    }
+
+    function awaitResponse(id: number): Promise<HostResponse | null> {
       return new Promise((resolveRequest, rejectRequest) => {
-        if (socket.readyState !== WebSocket.OPEN || closed) {
-          rejectRequest({ code: "disconnected", message: "Web connection closed", retryable: true });
-          return;
-        }
-        if (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
-          close("Web connection send buffer full");
-          rejectRequest({ code: "disconnected", message: "Web connection send buffer full", retryable: true });
-          return;
-        }
-        const id = nextId++;
-        socket.send(JSON.stringify({ type, id, request }));
         const timeout = setTimeout(() => close("Execution host request timed out"), REQUEST_TIMEOUT_MS);
         pending.set(id, { resolve: resolveRequest, reject: rejectRequest, timeout });
       });
+    }
+
+    // A notification resolves once it is on the socket: WebSocket delivery is
+    // ordered, and waiting for the gateway's reply serialized every keystroke
+    // behind a network round trip. The gateway only answers a failed notify.
+    function send(type: "request" | "notify", request: HostRequest): Promise<HostResponse | null> {
+      const error = writable();
+      if (error) return Promise.reject(error);
+      const id = nextId++;
+      socket.send(JSON.stringify({ type, id, request }));
+      return type === "notify" ? Promise.resolve(null) : awaitResponse(id);
+    }
+
+    function sendBinary(frame: Uint8Array, wait: boolean): Promise<HostResponse | null> {
+      const error = writable();
+      if (error) return Promise.reject(error);
+      const id = nextId++;
+      const message = new Uint8Array(5 + frame.length);
+      new DataView(message.buffer).setUint32(0, id, true);
+      message[4] = wait ? 1 : 0;
+      message.set(frame, 5);
+      socket.send(message);
+      return wait ? awaitResponse(id) : Promise.resolve(null);
     }
 
     socket.addEventListener("open", () => {
@@ -80,6 +105,14 @@ export function connectWebHost(
     });
     socket.addEventListener("message", (event) => {
       if (closed) return;
+      if (event.data instanceof ArrayBuffer) {
+        try {
+          deliverBinaryEvents(event.data, onEvent);
+        } catch {
+          close("Invalid binary frame from the Web gateway");
+        }
+        return;
+      }
       let message: GatewayMessage;
       try {
         message = JSON.parse(event.data);
@@ -99,6 +132,7 @@ export function connectWebHost(
               return result;
             },
             notify: async (request) => { await send("notify", request); },
+            sendBytes: (frame, wait) => sendBinary(frame, wait),
             disconnect: async () => { close("disconnected", false, true); },
           });
           break;
@@ -108,7 +142,12 @@ export function connectWebHost(
           break;
         case "response": {
           const request = pending.get(message.id);
-          if (!request) break;
+          if (!request) {
+            if ("Err" in message.result) {
+              console.warn("Web gateway notification failed", message.result.Err);
+            }
+            break;
+          }
           pending.delete(message.id);
           clearTimeout(request.timeout);
           if ("Ok" in message.result) request.resolve(message.result.Ok);

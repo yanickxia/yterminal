@@ -3,10 +3,10 @@
 // Mirrors the Rust-side logger (src-tauri/src/logger.rs): same level/source/
 // message shape and the same ISO-8601 UTC timestamp format, so when the user
 // exports logs the backend can merge both timelines into one chronological
-// file. Every entry is also forwarded to the Rust `log_event` command, which
-// appends it to the on-disk log — that's what makes the export complete even
-// for events that happen purely in the webview (keystrokes, focus changes,
-// xterm writes).
+// file. Entries are forwarded in batches to the Rust `log_events` command,
+// which appends them to the on-disk log — that's what makes the export
+// complete even for events that happen purely in the webview (focus changes,
+// xterm writes) without one IPC round trip per line.
 //
 // Privacy: we log sizes, ids, durations and control metadata — never terminal
 // content or user keystrokes themselves.
@@ -17,11 +17,20 @@ import { isWeb } from "./platform";
 export type LogLevel = "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE";
 
 const RING_CAPACITY = 5000;
+const FLUSH_DELAY_MS = 250;
+const MAX_BATCH = 200;
 const ring: string[] = [];
 
-// verbose gates DEBUG/TRACE. Default ON until the user opts out (the hang is
-// rare; we want maximum detail captured by default).
-let verbose = true;
+interface PendingEntry {
+  level: LogLevel;
+  source: string;
+  message: string;
+}
+let pending: PendingEntry[] = [];
+let flushTimer: ReturnType<typeof setTimeout> | undefined;
+
+// verbose gates DEBUG/TRACE. Off unless the user enables it in Settings.
+let verbose = false;
 
 export function setVerbose(on: boolean) {
   verbose = on;
@@ -59,8 +68,19 @@ export function log(level: LogLevel, source: string, message: string) {
       : console.log;
   c(line);
   if (isWeb) return;
-  // forward to the backend file (best effort; swallow if not in Tauri)
-  invoke("log_event", { level, source, message }).catch(() => {
+  pending.push({ level, source, message });
+  if (pending.length >= MAX_BATCH || level === "ERROR") flushLogs();
+  else if (!flushTimer) flushTimer = setTimeout(flushLogs, FLUSH_DELAY_MS);
+}
+
+/** Forward queued entries to the backend file (best effort). */
+export function flushLogs(): void {
+  if (flushTimer) clearTimeout(flushTimer);
+  flushTimer = undefined;
+  if (pending.length === 0) return;
+  const entries = pending;
+  pending = [];
+  invoke("log_events", { entries }).catch(() => {
     /* non-Tauri or backend busy — the ring still has it */
   });
 }
@@ -73,16 +93,12 @@ export const logger = {
   trace: (source: string, message: string) => log("TRACE", source, message),
 };
 
-/** The in-memory tail, newest last. Used as a fallback if export needs it. */
-export function ringSnapshot(): string[] {
-  return ring.slice();
-}
-
 /**
  * Sync verbose with the backend and write an export file. Returns the absolute
  * path of the written export, or throws with a message the UI can show.
  */
 export async function exportLogs(): Promise<string> {
+  flushLogs();
   // make sure the backend's verbose flag matches the UI before exporting
   try {
     await invoke("set_log_verbose", { verbose });
@@ -108,19 +124,6 @@ export async function clearLogs(): Promise<void> {
     await invoke("clear_logs");
   } catch {
     /* ignore */
-  }
-}
-
-/**
- * Pull the current verbose flag from the backend (source of truth) and mirror
- * it locally. Call once at startup.
- */
-export async function syncVerboseFromBackend(): Promise<void> {
-  try {
-    const v = await invoke<boolean>("get_log_verbose");
-    verbose = v;
-  } catch {
-    /* keep the local default */
   }
 }
 
@@ -156,4 +159,5 @@ export function installGlobalErrorLogging() {
   document.addEventListener("visibilitychange", () => {
     logger.debug("window", `visibility=${document.visibilityState}`);
   });
+  window.addEventListener("beforeunload", flushLogs);
 }

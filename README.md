@@ -286,11 +286,16 @@ Host → Workspace (sidebar)         <- agent SQLite authority + client cache
 | `src-tauri/src/agent/` | PTY ownership, workspace authority, journal/checkpoints and Unix-socket server |
 | `src/lib/host-transport.ts` | Shared local/SSH request, event, lease and reconnect transport |
 | `src/stores/settings-store.ts` | Appearance settings (theme / font / size), persisted separately |
-| `src/lib/terminal-manager.ts` | Owns live xterm.js + PTY instances; cache, attach/detach, fit, persist, live re-theme |
+| `src/lib/terminal-manager.ts` | Owns live xterm.js + PTY instances; cache, attach/detach, links, persist, close flush |
+| `src/lib/terminal-session.ts` | The live session registry shared by the terminal modules |
+| `src/lib/terminal-appearance.ts` | Live re-theme, font loading, WebGL glyph-atlas invalidation |
+| `src/lib/terminal-commands.ts` | Pane text for the AI sidebar, search, the AI agent's command runner |
+| `src/lib/ui-frames.ts` | Binary PTY output/input frames (mirrors `src-tauri/src/ui_frames.rs`) |
+| `src/stores/pane-runtime-store.ts` | Live per-pane titles and agent statuses from the owner daemon |
 | `src/lib/pane-tree.ts` | Pure split-tree transforms (split, remove, resize, collect leaves) |
 | `src/lib/scrollback.ts` | Local SQLite checkpoint/cache compatibility layer |
 | `src/lib/themes.ts` | Built-in skins + font presets; palette → xterm theme + CSS vars |
-| `src/components/` | `WorkspaceSidebar`, `TabBar`, `PaneRenderer`, `PaneTerminal`, `SettingsPanel` |
+| `src/components/` | `WorkspaceSidebar`, `TabBar`, `PaneRenderer`, `PaneTerminal`, `SettingsPanel` (tabs in `settings/`) |
 
 Terminals are **cached, not destroyed**, on tab/pane switch, so scrollback
 survives. PTYs are spawned lazily the first time a pane becomes visible.
@@ -307,6 +312,7 @@ Requires Node 18+ and Rust (stable).
 Useful checks without launching the GUI:
 
 ```bash
+npm test             # frontend unit tests (vitest)
 npm run build        # type-check + bundle the frontend
 npx tsc --noEmit     # type-check only
 ```
@@ -329,9 +335,9 @@ npx tsc --noEmit     # type-check only
 
 Release builds are produced automatically by GitHub Actions
 (`.github/workflows/release.yml`). To cut a release, use the helper script — it
-sets the version in all three manifests (`package.json`,
-`src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`) at once, then commits,
-tags, and pushes:
+sets the version in all four manifests (`package.json`,
+`src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `agent-cli/Cargo.toml`) at
+once, then commits, tags, and pushes:
 
 ```bash
 scripts/bump-version.sh 0.2.0 --push   # bump + commit + tag v0.2.0 + push
@@ -348,7 +354,7 @@ Doing it by hand instead:
 
 ```bash
 # bump the version in package.json, src-tauri/tauri.conf.json,
-# and src-tauri/Cargo.toml so they match, then:
+# src-tauri/Cargo.toml and agent-cli/Cargo.toml so they match, then:
 git tag v0.2.0
 git push origin v0.2.0
 ```

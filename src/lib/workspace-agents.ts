@@ -1,7 +1,8 @@
-import type { AgentKind, PaneLeaf, Workspace } from "./types";
+import type { AgentKind, PaneLeaf, PaneRuntimeStatus, Workspace } from "./types";
 import type { PtyAgentObservation } from "./agent-pty";
 import { persistedPtyObservation } from "./agent-pty";
 import { collectLeaves } from "./pane-tree";
+import { tabDisplayName } from "./tab-title";
 
 export type { AgentKind };
 export type AgentRunState = PtyAgentObservation["state"];
@@ -22,6 +23,19 @@ export interface WorkspaceAgentEntry {
   reason: string;
 }
 
+/**
+ * The owner daemon's live per-pane titles and statuses. They live in
+ * pane-runtime-store rather than the workspace tree, so callers pass them in;
+ * a leaf's own runtime fields only remain as a fallback for cached documents.
+ */
+export interface PaneRuntimeView {
+  titles?: Readonly<Record<string, string>>;
+  statuses?: Readonly<Record<string, PaneRuntimeStatus>>;
+  autoTabTitle?: boolean;
+}
+
+const NO_RUNTIME: PaneRuntimeView = {};
+
 export interface WorkspaceAgentSummary {
   entries: WorkspaceAgentEntry[];
   total: number;
@@ -32,18 +46,21 @@ export interface WorkspaceAgentSummary {
 
 export function classify(
   leaf: PaneLeaf,
-  observations: ReadonlyMap<string, PtyAgentObservation> = new Map()
+  observations: ReadonlyMap<string, PtyAgentObservation> = new Map(),
+  runtime: PaneRuntimeView = NO_RUNTIME
 ): PtyAgentObservation {
-  if (leaf.runtimeStatus === "background") return { state: "unknown", source: "unknown", reason: "Agent process is alive in the background; current screen belongs to another job" };
+  const status = runtime.statuses?.[leaf.id] ?? leaf.runtimeStatus;
+  if (status === "background") return { state: "unknown", source: "unknown", reason: "Agent process is alive in the background; current screen belongs to another job" };
   const observed = observations.get(leaf.id);
   const local = observed?.instanceId && observed.instanceId !== leaf.agent?.instanceId ? undefined : observed;
-  const owner = persistedPtyObservation(leaf);
+  const owner = persistedPtyObservation(leaf, status);
   return local && local.state !== "unknown" ? local : owner.state !== "unknown" ? owner : local ?? owner;
 }
 
 export function workspaceAgentSummary(
   workspace: Workspace | undefined,
-  observations: ReadonlyMap<string, PtyAgentObservation> = new Map()
+  observations: ReadonlyMap<string, PtyAgentObservation> = new Map(),
+  runtime: PaneRuntimeView = NO_RUNTIME
 ): WorkspaceAgentSummary {
   const entries: WorkspaceAgentEntry[] = [];
   const summary = { entries, total: 0, attention: 0, executing: 0, waiting: 0 };
@@ -52,12 +69,12 @@ export function workspaceAgentSummary(
     if (tab.file) continue;
     for (const leaf of collectLeaves(tab.root)) {
       if (!leaf.agent) continue;
-      const observation = classify(leaf, observations);
+      const observation = classify(leaf, observations, runtime);
       entries.push({
         kind: leaf.agent.kind,
         command: leaf.agent.command,
         tabId: tab.id,
-        tabName: tab.customName?.trim() || tab.name,
+        tabName: tabDisplayName(tab, runtime.titles?.[tab.activePaneId], runtime.autoTabTitle ?? true),
         agentName: leaf.agentName,
         tabIcon: tab.icon,
         paneId: leaf.id,
@@ -77,11 +94,12 @@ export interface WorkspaceAgentStatus { total: number; state: AgentRunState; }
 
 export function workspacesAgentStatus(
   workspaces: Workspace[],
-  observations: ReadonlyMap<string, PtyAgentObservation> = new Map()
+  observations: ReadonlyMap<string, PtyAgentObservation> = new Map(),
+  runtime: PaneRuntimeView = NO_RUNTIME
 ): Map<string, WorkspaceAgentStatus> {
   const out = new Map<string, WorkspaceAgentStatus>();
   for (const workspace of workspaces) {
-    const summary = workspaceAgentSummary(workspace, observations);
+    const summary = workspaceAgentSummary(workspace, observations, runtime);
     if (!summary.total) continue;
     let state: AgentRunState = "unknown";
     for (const entry of summary.entries) {

@@ -10,10 +10,23 @@ RUN npm run build
 FROM rust:bookworm AS backend
 WORKDIR /build
 COPY agent-cli/Cargo.toml agent-cli/Cargo.lock ./agent-cli/
+# Build the dependency graph against stub sources in its own layer, so a source
+# edit does not re-download and recompile every crate (bundled SQLite alone
+# takes minutes).
+RUN mkdir -p agent-cli/src \
+    && echo 'fn main() {}' > agent-cli/src/main.rs \
+    && echo 'fn main() {}' > agent-cli/src/web.rs \
+    && touch agent-cli/src/lib.rs \
+    && cargo build --locked --release --manifest-path agent-cli/Cargo.toml \
+        --features web --bin yterminal-agent --bin yterminal-web \
+    && rm -rf agent-cli/src
 COPY agent-cli/src ./agent-cli/src
 COPY src-tauri/src ./src-tauri/src
-RUN cargo build --locked --release --manifest-path agent-cli/Cargo.toml \
-    --features web --bin yterminal-agent --bin yterminal-web
+# COPY keeps the context's mtimes, which can predate the stub build above;
+# touching the crate roots makes cargo rebuild yterminal from real sources.
+RUN touch agent-cli/src/main.rs agent-cli/src/web.rs agent-cli/src/lib.rs \
+    && cargo build --locked --release --manifest-path agent-cli/Cargo.toml \
+        --features web --bin yterminal-agent --bin yterminal-web
 
 FROM debian:bookworm-slim
 RUN apt-get update \

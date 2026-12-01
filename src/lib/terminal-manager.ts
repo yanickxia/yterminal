@@ -13,7 +13,6 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { ensureTerminalFontLoaded } from "./terminal-font";
-import { clearTextureAtlases } from "./webgl-atlas";
 import { installWebglGlyphAtlas } from "./webgl-glyph-atlas";
 import { detectIsMac, shouldOpenLink } from "./link-modifier";
 import { openUrl } from "./opener";
@@ -34,14 +33,12 @@ import {
   offsetToColumn,
   offsetToColumnExclusive,
   columnToOffset,
-  type BufferLineLike,
 } from "./terminal-cell-columns";
-import { cleanTerminalText, stripAnsi } from "./terminal-text";
 import { sanitizeTabTitle } from "./tab-title";
 import { attachOrphanCompositionEndGuard } from "./terminal-composition-guard";
 import { shouldSuppressNativePaste } from "./paste-suppress";
 import { shouldSuppressContextMenu } from "./context-menu-suppress";
-import { spawn, type IPty } from "./pty";
+import { spawn } from "./pty";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isWeb } from "./platform";
@@ -50,26 +47,15 @@ import {
   loadScrollback,
   clearScrollback,
 } from "./scrollback";
-import {
-  getTheme,
-  getFont,
-  getUiFont,
-  toXtermTheme,
-  type ThemePalette,
-} from "./themes";
-import { useSettingsStore } from "../stores/settings-store";
-import { resolveScrollback } from "../stores/settings-store";
-import { useWorkspaceStore } from "../stores/workspace-store";
+import { resolveScrollback, useSettingsStore } from "../stores/settings-store";
+import { flushWorkspacePersistence, useWorkspaceStore } from "../stores/workspace-store";
 import { markAttention } from "../stores/attention-store";
-import { markActivity, clearActivity } from "../stores/activity-store";
 import { detectPtyAgent, readAgentScreen } from "./agent-pty";
 import { setPtyObservation, useAgentPtyStore } from "../stores/agent-pty-store";
 import { SHOW_CURSOR, shouldRestoreCursor } from "./cursor-visibility";
 import { playAlertSound } from "./alert-sound";
 import { collectLeafIds, findLeaf } from "./pane-tree";
-import { getVerbose, logger } from "./logger";
-import type { AgentKind } from "./types";
-import { paneAgentEnv } from "./agent";
+import { flushLogs, getVerbose, logger } from "./logger";
 import {
   disconnectAllWorkspaceHosts,
   isRemoteWorkspace,
@@ -77,24 +63,55 @@ import {
 } from "./workspace-sync";
 import { buildResumeCommand } from "./agent-detect";
 import {
-  makeSentinel,
-  parseResult,
-  sentinelCommand,
-  scrubCommandEcho,
-} from "./agent-run";
-import {
   formatLatencySummary,
   makeInputLatencyTracker,
 } from "./input-latency";
 import {
-  disableVisibilityPause,
-  type VisibilityPauseRenderService,
+  installTerminalRenderVisibility,
+  type TerminalRenderMode,
 } from "./terminal-renderer-visibility";
+import {
+  fitSession,
+  locatePane,
+  measureTerminalFont,
+  sessions,
+  xtermCore,
+  type Session,
+} from "./terminal-session";
+import {
+  applyChromeVars,
+  applyDividerVars,
+  applyUiFontVar,
+  clearAllTextureAtlases,
+  currentAppearance,
+  xtermThemeFor,
+} from "./terminal-appearance";
+import { snapshotAllAgents } from "./terminal-agent-env";
 
 const isMac = typeof navigator !== "undefined" && detectIsMac();
 const isLinux =
   typeof navigator !== "undefined" &&
   navigator.userAgent.toLowerCase().includes("linux");
+
+/** A title must stay unchanged this long before it becomes the stored name. */
+const TITLE_SETTLE_MS = 2_000;
+/** Delay before snapshotting a pane that was just hidden by a tab switch. */
+const DETACH_PERSIST_DELAY_MS = 1_000;
+/** Upper bound for the window-close flush before the window is destroyed. */
+const CLOSE_FLUSH_DEADLINE_MS = 2_000;
+const AGENT_SCREEN_SAMPLE_MS = 300;
+
+let windowRenderMode: TerminalRenderMode = "active";
+
+function updateWindowRenderMode(focused: boolean): void {
+  const mode = document.hidden ? "hidden" : focused ? "active" : "throttled";
+  if (mode === windowRenderMode) return;
+  windowRenderMode = mode;
+  document.documentElement.toggleAttribute("data-window-inactive", mode !== "active");
+  for (const s of sessions.values()) {
+    if (s.el.isConnected) s.renderVisibility?.setMode(mode);
+  }
+}
 
 // Lazily-resolved, cached home directory. Used to expand `~`-prefixed paths in
 // clicked terminal tokens. Resolved once on first need; failures (non-Tauri /
@@ -138,133 +155,6 @@ function scheduleCommandSettled(): void {
   }, 250);
 }
 
-interface Session {
-  term: Terminal;
-  fit: FitAddon;
-  serialize: SerializeAddon;
-  search: SearchAddon;
-  pty: IPty;
-  /** the detached DOM element that hosts this terminal */
-  el: HTMLDivElement;
-  /**
-   * Whether xterm's `open()` has been called for this session. xterm's
-   * documented contract is that the parent passed to `open()` must already be
-   * in the DOM; calling it on a detached node leaves the renderer with zero
-   * dimensions and certain addon hooks misbehaving. We therefore defer
-   * `open()` until the first real `attachSession` call.
-   */
-  opened: boolean;
-  disposed: boolean;
-  /** the shell process has exited (user typed `exit` or it died) */
-  exited: boolean;
-  /** An explicit jump to the latest output while this terminal is detached. */
-  scrollToBottomOnAttach?: boolean;
-  /**
-   * Latest cwd reported by the shell via OSC 7 (`\e]7;file://host/path\a`),
-   * refreshed on every prompt. Our native pty layer exposes the OS child pid,
-   * so when this signal is stale or absent we can query the process directly.
-   */
-  shellCwd?: string;
-  /**
-   * Resume command queued for a restored pane. Injected once the shell is
-   * ready (first OSC 7 prompt, or a timeout fallback for bare shells).
-   */
-  pendingResume?: string;
-  /** Whether the queued resume command has already been injected. */
-  resumeInjected: boolean;
-  /**
-   * Cleanup for the Linux-only orphan-composition guard, attached on first
-   * `open()`. WebKitGTK IMEs commit CJK via an orphan `compositionend` with no
-   * matching `compositionstart`, which xterm re-sends as the whole textarea
-   * buffer — the "你好 → 你好你你好好…" duplication. See
-   * terminal-composition-guard.ts.
-   */
-  compositionGuardCleanup?: () => void;
-  /**
-   * The GPU renderer addon, attached on first `open()` for a real speed-up over
-   * xterm's default DOM renderer. Kept on the session so we can dispose it on
-   * context loss (fall back to DOM) and on session teardown. `undefined` when
-   * WebGL is unavailable (headless / no GPU) — xterm then uses the DOM renderer.
-   */
-  webgl?: WebglAddon;
-  /** Cleanup for yterminal's WebGL glyph atlas rasterization policy. */
-  glyphAtlasCleanup?: () => void;
-  /**
-   * Cleanup for the alternate/normal-buffer repaint listener. xterm clears
-   * the renderer synchronously on a buffer switch but schedules the matching
-   * full repaint through its frame debouncer. A cached full-screen TUI can be
-   * left permanently blank if that one repaint is lost while re-parenting or
-   * changing renderers, because it may emit no more output afterward.
-   */
-  bufferRefreshCleanup?: () => void;
-  /** Coalesced recovery frame shared by buffer switches and renderer fallback. */
-  fullRefreshFrame?: number;
-  /**
-   * When a keyboard paste shortcut (Ctrl+Shift+V / Cmd+V) fires, we call
-   * `pasteInto` ourselves. On webkit2gtk the same keypress ALSO emits a native
-   * `paste` event that xterm handles — pasting twice. We stamp this timestamp
-   * on the shortcut and swallow a native `paste` arriving right after it. See
-   * paste-suppress.ts.
-   */
-  pasteViaShortcutAt?: number;
-  /** Cleanup for the native-paste de-dupe listener. */
-  pasteDedupeCleanup?: () => void;
-  /** Cleanup for the tmux/TUI mouse-mode file-link click bridge listener. */
-  linkClickBridgeCleanup?: () => void;
-  /**
-   * When a modified Enter (Ctrl/Cmd/Alt/Shift+Enter) is handled we emit the
-   * Claude Code-compatible ESC+CR sequence (see enter-key.ts). On macOS, Ctrl
-   * is the "secondary click" modifier, so that same keydown ALSO makes
-   * WKWebView dispatch a `contextmenu` event — popping the Copy/Paste menu
-   * unexpectedly. We stamp
-   * this timestamp and swallow a `contextmenu` arriving right after it. See
-   * context-menu-suppress.ts.
-   */
-  modifiedEnterAt?: number;
-  /**
-   * Latest sanitized-input title the shell/agent reported via OSC 0/2. Kept on
-   * the session (not just the onTitleChange closure) so clearing a tab's manual
-   * name can immediately re-apply the live title instead of waiting for the next
-   * redraw. Empty until the first title event.
-   */
-  lastTitle?: string;
-  ptyAgentKind?: AgentKind;
-  ptyAgentInstance?: string;
-  ptyAgentDirty?: boolean;
-  ptyAgentPendingIdleAt?: number;
-}
-
-interface XtermCoreInternals {
-  _charSizeService?: { hasValidSize?: boolean; measure?: () => void };
-  _renderService?: VisibilityPauseRenderService & {
-    _pausedResizeTask?: { flush?: () => void };
-  };
-  // The element xterm attaches its own mouse listeners to (rows layer). Used by
-  // the tmux/TUI mouse-mode click bridge to map a screen click to a buffer cell.
-  screenElement?: HTMLElement;
-  // True while a TUI/tmux has enabled terminal mouse reporting; in that mode
-  // xterm forwards clicks to the PTY and never fires the LinkProvider.
-  coreMouseService?: { areMouseEventsActive?: boolean };
-  // Maps a MouseEvent to 1-based [col, row] terminal coordinates within `el`.
-  _mouseService?: {
-    getCoords?: (
-      event: MouseEvent,
-      element: HTMLElement,
-      cols: number,
-      rows: number
-    ) => [number, number] | undefined;
-  };
-  _bufferService?: {
-    cols: number;
-    rows: number;
-    buffer: {
-      ydisp: number;
-      lines: { length: number };
-      getLine: (i: number) => BufferLineLike | undefined;
-    };
-  };
-}
-
 /**
  * Per-pane callbacks fired when the shell process exits, so the UI can close
  * the dead pane. Registered by PaneTerminal; keyed by pane/tab id.
@@ -295,25 +185,32 @@ export function offSessionControl(tabId: string) {
   controlListeners.delete(tabId);
 }
 
-/** Persist a session's fully parsed current buffer to storage (best effort). */
+/**
+ * Persist a session's fully parsed current buffer to storage (best effort).
+ * Skipped when nothing was parsed since the last snapshot: serializing a full
+ * scrollback is tens of milliseconds per pane, and an idle pane would
+ * otherwise rewrite identical megabytes to both databases every tick.
+ */
 async function persist(id: string, s: Session): Promise<void> {
-  if (s.disposed) return;
+  if (s.disposed || s.pty.readOnly) return;
+  if (s.persistedSeq === s.pty.parsedSequence) return;
   try {
     await s.pty.waitForParserIdle(2_000);
     // The serializer omits the transient DEC 2026 mode. Keep the previous
     // checkpoint while the program is still writing this synchronized frame.
     if (s.disposed || !s.pty.isParserIdle() || s.term.modes.synchronizedOutputMode) return;
+    const throughSeq = s.pty.parsedSequence;
+    if (s.persistedSeq === throughSeq) return;
     const snapshot = s.serialize.serialize();
     saveScrollback(id, snapshot);
     // The daemon keeps the authoritative reconnect checkpoint. The local
     // SQLite copy remains as a migration/offline fallback during rollout.
     s.pty.checkpoint(snapshot);
+    s.persistedSeq = throughSeq;
   } catch {
     /* serialize can throw on an empty/closed buffer */
   }
 }
-
-const sessions = new Map<string, Session>();
 
 function recordPaneCwd(paneId: string, cwd: string) {
   if (sessions.get(paneId)?.pty.readOnly) return;
@@ -327,37 +224,20 @@ function recordPaneCwd(paneId: string, cwd: string) {
       const tabCwdAlreadyCurrent =
         paneId !== t.activePaneId || t.cwd === normalized;
       if (leaf.cwd === normalized && tabCwdAlreadyCurrent) return;
-      store.updatePaneCwd(w.id, t.id, paneId, normalized);
+      // The owner daemon parses the same OSC 7 and records the cwd in the
+      // shared document itself; only the local projection needs updating.
+      store.updatePaneCwd(w.id, t.id, paneId, normalized, { sync: false });
       return;
     }
   }
 }
 
-/** Locate a pane leaf and the workspace/tab it lives in. */
-function locatePane(paneId: string) {
-  const store = useWorkspaceStore.getState();
-  for (const w of store.workspaces) {
-    for (const t of w.tabs) {
-      const leaf = findLeaf(t.root, paneId);
-      if (leaf)
-        return {
-          store,
-          workspaceId: w.id,
-          hostId: w.hostId ?? "local",
-          tabId: t.id,
-          leaf,
-        };
-    }
-  }
-  return null;
-}
-
 /**
- * Push a shell/agent-reported title onto the pane's tab as its auto name.
- * Only the tab's *active* pane may drive the title — a background split in the
- * same tab shouldn't fight it — and the store drops the write when the user
- * pinned a customName or the name is unchanged. Gated by the `autoTabTitle`
- * setting.
+ * Store a settled shell/agent title as the tab's fallback auto name. The live
+ * tab label comes from the daemon's runtime title (see `tabDisplayName`);
+ * this keeps a meaningful name in the shared document for clients and moments
+ * without one. Only the tab's *active* pane may drive it, a customName always
+ * wins, and the `autoTabTitle` setting gates it.
  */
 function applyPaneTitle(paneId: string, rawTitle: string) {
   if (!useSettingsStore.getState().autoTabTitle) return;
@@ -421,58 +301,6 @@ function closePaneForExitedSession(paneId: string) {
   disposeSession(paneId);
 }
 
-function xtermCore(s: Session): XtermCoreInternals | undefined {
-  return (s.term as unknown as { _core?: XtermCoreInternals })._core;
-}
-
-function measureTerminalFont(s: Session): boolean {
-  if (!s.el.isConnected) return false;
-  try {
-    xtermCore(s)?._charSizeService?.measure?.();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function resumeXtermRenderer(s: Session): boolean {
-  try {
-    const core = xtermCore(s);
-    const renderService = core?._renderService;
-    if (!renderService) return false;
-    // These terminals are intentionally cached and re-parented between tabs.
-    // xterm's IntersectionObserver pause can therefore get stuck in WKWebView;
-    // disable that observer and explicitly resume before fitting/refreshing.
-    // Disconnect alone is insufficient: WKWebView may already have queued a
-    // non-intersecting callback which runs after nvim's final startup output,
-    // leaves the freshly-cleared alternate-buffer canvas paused, and leaves no
-    // later write to wake it. The helper also neutralizes that stale callback's
-    // dynamically-looked-up handler.
-    const needsRefresh = disableVisibilityPause(renderService);
-    if (!core?._charSizeService?.hasValidSize) {
-      core?._charSizeService?.measure?.();
-    }
-    renderService._pausedResizeTask?.flush?.();
-    return needsRefresh;
-  } catch {
-    /* xterm internals changed; normal refresh below is still best effort */
-    return false;
-  }
-}
-
-function refreshResumedXterm(s: Session): void {
-  if (!resumeXtermRenderer(s) || !s.el.parentElement) return;
-  // Output can parse while term.open/loadAddon is still establishing the
-  // renderer, before the visibility guard above has observed an earlier
-  // pause/full-refresh request. Re-check after each parsed batch and repaint
-  // only when recovery was actually pending. This keeps ordinary output on
-  // xterm's fast incremental path while ensuring Enter/new prompt output is
-  // visible immediately instead of waiting for another UI interaction.
-  s.term.refresh(0, s.term.rows - 1);
-  const renderService = xtermCore(s)?._renderService;
-  if (renderService) renderService._needsFullRefresh = false;
-}
-
 /**
  * Guarantee one full repaint on the frame after a renderer-invalidating
  * transition. This deliberately stays off the ordinary output path: entering
@@ -481,15 +309,15 @@ function refreshResumedXterm(s: Session): void {
  * no later bytes to trigger another render.
  */
 function scheduleFullTerminalRefresh(s: Session, reason: string): void {
-  if (s.disposed || s.fullRefreshFrame !== undefined) return;
+  if (
+    s.disposed || !s.el.isConnected || windowRenderMode === "hidden" ||
+    s.fullRefreshFrame !== undefined
+  ) return;
   s.fullRefreshFrame = requestAnimationFrame(() => {
     s.fullRefreshFrame = undefined;
-    if (s.disposed || !s.opened || !s.el.parentElement) return;
+    if (s.disposed || !s.opened || !s.el.isConnected || windowRenderMode === "hidden") return;
     try {
-      resumeXtermRenderer(s);
       s.term.refresh(0, s.term.rows - 1);
-      const renderService = xtermCore(s)?._renderService;
-      if (renderService) renderService._needsFullRefresh = false;
       logger.debug(
         "term",
         `forced full refresh pane=${s.el.dataset.paneId ?? "?"} reason=${reason}`
@@ -498,29 +326,6 @@ function scheduleFullTerminalRefresh(s: Session, reason: string): void {
       /* renderer was replaced/disposed again before the recovery frame */
     }
   });
-}
-
-/** Push a theme palette onto the app-chrome CSS variables. */
-function applyChromeVars(p: ThemePalette) {
-  if (typeof document === "undefined") return;
-  const r = document.documentElement.style;
-  r.setProperty("--bg-dark", p.bgDark);
-  r.setProperty("--bg-medium", p.bgMedium);
-  r.setProperty("--bg-light", p.bgLight);
-  r.setProperty("--fg", p.fg);
-  r.setProperty("--fg-dim", p.fgDim);
-  r.setProperty("--accent", p.accent);
-}
-
-/** Read the current appearance from the settings store. */
-function currentAppearance() {
-  const { themeId, fontId, uiFontId, fontSize } = useSettingsStore.getState();
-  return {
-    theme: getTheme(themeId),
-    font: getFont(fontId),
-    uiFont: getUiFont(uiFontId),
-    fontSize,
-  };
 }
 
 function pickShell(): { cmd: string; args: string[] } {
@@ -586,7 +391,7 @@ export function getOrCreateSession(tabId: string, cwd: string): Session {
     // fonts whose natural advance exceeds the cell are clipped/rounded per
     // glyph, so they render at inconsistent sizes on the GPU path.
     rescaleOverlappingGlyphs: true,
-    theme: toXtermTheme(theme.palette),
+    theme: xtermThemeFor(theme.palette),
     scrollback: resolveScrollback(useSettingsStore.getState().scrollbackLines),
   });
   const fit = new FitAddon();
@@ -701,16 +506,22 @@ export function getOrCreateSession(tabId: string, cwd: string): Session {
   // the buffer and event emitters, all of which exist from Terminal
   // construction.
 
-  // replay any persisted scrollback from a previous launch before wiring the
-  // live shell, so old output appears above the fresh prompt.
-  const restored = loadScrollback(tabId);
-  let restoringScrollback = Boolean(restored);
-  if (restored) {
-    term.write(restored, () => {
+  // The legacy local snapshot only matters when the agent cannot provide the
+  // screen: a brand-new shell without inherited history (it then sits above
+  // the new prompt) or an owner host that is unreachable. An authoritative
+  // reset replay supersedes it, so it is not parsed in that case.
+  let legacySnapshot: string | undefined = loadScrollback(tabId) || undefined;
+  let restoringScrollback = false;
+  const writeLegacySnapshot = () => {
+    const snapshot = legacySnapshot;
+    legacySnapshot = undefined;
+    if (!snapshot) return;
+    restoringScrollback = true;
+    term.write(snapshot, () => {
       restoringScrollback = false;
     });
     term.write("\r\n\x1b[90m[restored previous session]\x1b[0m\r\n");
-  }
+  };
 
   const { cmd, args } = pickShell();
   // Spawn exactly where the pane says it should spawn. New-tab defaults are
@@ -762,14 +573,17 @@ export function getOrCreateSession(tabId: string, cwd: string): Session {
   // filtering by readOnly instead loses the first resize during a takeover.
   let applyingAgentResize = false;
 
+  pty.onReplayBegin((reset) => {
+    if (reset) legacySnapshot = undefined;
+    else writeLegacySnapshot();
+  });
+  pty.onUnavailable(writeLegacySnapshot);
   // A fresh remote attach may require replacing a stale local xterm with the
   // agent checkpoint. Register this before the async attach can replay data.
+  // RIS goes through the write queue: a synchronous term.reset() would run
+  // before bytes already queued and let them reappear above the replay.
   pty.onReset(() => {
-    try {
-      term.reset();
-    } catch {
-      /* renderer may not be opened yet; the empty terminal is already clean */
-    }
+    term.write("\x1bc");
   });
   pty.onRemoteResize(({ cols, rows }) => {
     try {
@@ -808,11 +622,14 @@ export function getOrCreateSession(tabId: string, cwd: string): Session {
       const path = decodeURIComponent(data.slice(slash));
       if (s?.shellCwd !== path) {
         if (s) s.shellCwd = path;
-        recordPaneCwd(tabId, path);
+        if (!pty.replayingOutput) recordPaneCwd(tabId, path);
       }
     } catch {
       /* malformed percent-encoding — leave shellCwd untouched */
     }
+    // Replayed history repeats every old prompt; none of them is a command
+    // finishing now.
+    if (pty.replayingOutput || restoringScrollback) return true;
     // OSC 7 fires on every prompt, i.e. right after a command finishes — the
     // moment the working tree may have changed. Nudge the git sidebar to
     // re-read (debounced; no-ops when nothing is listening / panel closed).
@@ -899,7 +716,7 @@ export function getOrCreateSession(tabId: string, cwd: string): Session {
   // chime (gated by the user setting + throttled). A bell in the *focused*
   // pane is ignored — the user is already there.
   term.onBell(() => {
-    if (isPaneFocused(tabId)) return;
+    if (pty.replayingOutput || restoringScrollback || isPaneFocused(tabId)) return;
     markAttention(tabId);
     const { alertSoundEnabled, alertVolume } = useSettingsStore.getState();
     if (alertSoundEnabled) {
@@ -907,40 +724,40 @@ export function getOrCreateSession(tabId: string, cwd: string): Session {
     }
   });
 
-  // Auto tab title: shells and coding agents set the terminal title (OSC 0/2)
-  // to their current activity — a cwd, a running command, or (Claude Code /
-  // Codex) the step they're on. xterm parses that into onTitleChange; we sink
-  // it into the tab's auto name so an un-renamed tab tracks what's happening
-  // inside it. Throttled so a TUI redrawing its title on every keystroke can't
-  // thrash the store. `customName`/setting checks live in applyPaneTitle.
-  let lastTitle = "";
-  let titleTimer: ReturnType<typeof setTimeout> | undefined;
+  // Auto tab title: the live label follows the daemon's runtime title. Here a
+  // title that stayed unchanged for a moment becomes the tab's stored fallback
+  // name; agent spinners rewrite theirs every frame and must not turn into a
+  // stream of revisioned document writes. Checks live in applyPaneTitle.
   term.onTitleChange((title) => {
-    if (s) s.ptyAgentDirty = true;
-    if (title === lastTitle) return;
-    lastTitle = title;
-    if (s) s.lastTitle = title;
-    if (titleTimer) return;
-    titleTimer = setTimeout(() => {
-      titleTimer = undefined;
-      applyPaneTitle(tabId, lastTitle);
-    }, 150);
+    if (!s) return;
+    if (title === s.lastTitle || pty.replayingOutput) return;
+    s.lastTitle = title;
+    if (s.titleTimer) clearTimeout(s.titleTimer);
+    const session = s;
+    s.titleTimer = setTimeout(() => {
+      session.titleTimer = undefined;
+      if (!session.disposed && session.lastTitle) applyPaneTitle(tabId, session.lastTitle);
+    }, TITLE_SETTLE_MS);
   });
 
   // wire data both directions.
   // pty.onData yields Uint8Array; xterm's write() accepts Uint8Array directly.
-  // Each chunk also stamps the activity store so "an agent is producing output
-  // right now" (executing) is distinguishable from "idle at a prompt".
   pty.onData((data: Uint8Array) => {
-    markActivity(tabId);
     const verbose = getVerbose();
     if (verbose) {
       inputLatency.markOutput(performance.now());
     }
-    term.write(data, () => {
-      pty.acknowledgeData(data);
-      if (verbose) inputLatency.markParsed(performance.now());
-    });
+    try {
+      term.write(data, () => {
+        pty.acknowledgeData(data);
+        if (verbose) inputLatency.markParsed(performance.now());
+      });
+    } catch (error) {
+      // xterm refuses writes once ~50 MB are pending. The bytes are gone, so
+      // the pty must resynchronize instead of waiting for their callback.
+      logger.warn("term", `write rejected pane=${tabId}: ${String(error)}`);
+      pty.rejectData(data);
+    }
   });
   term.onRender(() => {
     if (!getVerbose()) return;
@@ -948,10 +765,7 @@ export function getOrCreateSession(tabId: string, cwd: string): Session {
     if (summary) logger.debug("perf", formatLatencySummary(summary));
   });
   term.onWriteParsed(() => {
-    if (s) {
-      s.ptyAgentDirty = true;
-      refreshResumedXterm(s);
-    }
+    if (s) schedulePtyAgentSample(tabId, s);
   });
   // term.onData fires for every keystroke/paste leaving xterm toward the pty.
   term.onData((data: string) => {
@@ -971,9 +785,10 @@ export function getOrCreateSession(tabId: string, cwd: string): Session {
   pty.onExit((e) => {
     logger.info("term", `session exit pane=${tabId} code=${e.exitCode}`);
     if (s?.disposed) return;
-    if (s) s.exited = true;
-    clearActivity(tabId);
-    setPtyObservation(tabId);
+    if (s) {
+      s.exited = true;
+      clearPtyAgentSample(tabId, s);
+    }
     term.writeln("\r\n\x1b[90m[process exited]\x1b[0m");
     // notify the app so it can close the now-dead pane (standard terminal
     // behavior: exiting the shell closes the split / tab).
@@ -995,6 +810,7 @@ export function getOrCreateSession(tabId: string, cwd: string): Session {
     resumeInjected: false,
   };
   sessions.set(tabId, s);
+  syncPtyAgent(tabId, s);
 
   // Full-screen programs use the alternate buffer. xterm clears the current
   // renderer synchronously on every normal↔alternate transition, then relies
@@ -1056,6 +872,11 @@ export function attachSession(tabId: string, container: HTMLElement, cwd: string
   if (!s.opened) {
     s.term.open(s.el);
     s.opened = true;
+    s.renderVisibility = installTerminalRenderVisibility(
+      xtermCore(s)?._renderService,
+      windowRenderMode,
+      () => s.term.refresh(0, s.term.rows - 1)
+    );
     // GPU renderer: xterm's default DOM renderer repaints per-cell and is the
     // dominant source of keystroke-to-screen lag. Load the WebGL addon now that
     // the terminal is in the DOM (its contract requires open() first). On GPU
@@ -1219,21 +1040,17 @@ export function attachSession(tabId: string, container: HTMLElement, cwd: string
     s.linkClickBridgeCleanup = () =>
       s.el.removeEventListener("mousedown", onCaptureMouseDown, true);
   }
-  resumeXtermRenderer(s);
+  s.renderVisibility?.setMode(windowRenderMode);
   // defer fit until layout settles
   requestAnimationFrame(() => {
     if (s.disposed || s.el.parentElement !== container) return;
     try {
-      resumeXtermRenderer(s);
       // Re-parented terminals may carry metrics measured while their previous
       // host was detached. This attach rAF is the first reliably measurable
       // point, so re-measure even when no explicit dirty flag survived.
       measureTerminalFont(s);
       if (!s.pty.readOnly) s.fit.fit();
-      resumeXtermRenderer(s);
       s.term.refresh(0, s.term.rows - 1);
-      const renderService = xtermCore(s)?._renderService;
-      if (renderService) renderService._needsFullRefresh = false;
       // xterm 6 keeps the virtual scrollbar and buffer offset with the
       // cached terminal. Only an explicit jump overrides that position.
       if (s.scrollToBottomOnAttach) {
@@ -1261,6 +1078,7 @@ export function attachSession(tabId: string, container: HTMLElement, cwd: string
 export function detachSession(tabId: string) {
   const s = sessions.get(tabId);
   if (s && s.el.parentElement) {
+    s.renderVisibility?.setMode("hidden");
     // Explicitly blur before removing the focused helper textarea. WebKit can
     // otherwise skip the native IME cancellation when its focused node is
     // detached, leaving the next composition unable to start cleanly.
@@ -1269,21 +1087,28 @@ export function detachSession(tabId: string) {
     } catch {
       /* terminal was already detached */
     }
-    void persist(tabId, s);
+    // Snapshot after the newly shown tab has painted, not before it.
+    if (s.persistTimer) clearTimeout(s.persistTimer);
+    const session = s;
+    s.persistTimer = setTimeout(() => {
+      session.persistTimer = undefined;
+      void persist(tabId, session);
+    }, DETACH_PERSIST_DELAY_MS);
     s.el.parentElement.removeChild(s.el);
   }
 }
 
-/** Permanently kill a tab's shell + terminal (called on tab close). */
-export function disposeSession(tabId: string) {
-  const s = sessions.get(tabId);
-  if (!s) return;
-  logger.info("term", `dispose pane=${tabId} pid=${s.pty.pid ?? "?"}`);
+/**
+ * Tear down the cached xterm and every listener/timer attached to it. `pty`
+ * decides what happens to the remote shell: killed on close, merely detached
+ * when a remote tab is unloaded locally.
+ */
+function releaseSession(tabId: string, s: Session, pty: "kill" | "detach"): void {
   s.disposed = true;
   sessions.delete(tabId);
-  clearActivity(tabId);
   controlListeners.delete(tabId);
-  setPtyObservation(tabId);
+  clearPtyAgentSample(tabId, s);
+  s.renderVisibility?.dispose();
   s.compositionGuardCleanup?.();
   s.pasteDedupeCleanup?.();
   s.linkClickBridgeCleanup?.();
@@ -1292,11 +1117,14 @@ export function disposeSession(tabId: string) {
     cancelAnimationFrame(s.fullRefreshFrame);
     s.fullRefreshFrame = undefined;
   }
+  if (s.titleTimer) clearTimeout(s.titleTimer);
+  if (s.persistTimer) clearTimeout(s.persistTimer);
   s.glyphAtlasCleanup?.();
   try {
-    s.pty.kill();
+    if (pty === "kill") s.pty.kill();
+    else s.pty.detach();
   } catch {
-    /* already dead */
+    /* already dead or detached */
   }
   // Release the GPU context before tearing down the terminal.
   try {
@@ -1306,6 +1134,14 @@ export function disposeSession(tabId: string) {
   }
   s.term.dispose();
   s.el.remove();
+}
+
+/** Permanently kill a tab's shell + terminal (called on tab close). */
+export function disposeSession(tabId: string) {
+  const s = sessions.get(tabId);
+  if (!s) return;
+  logger.info("term", `dispose pane=${tabId} pid=${s.pty.pid ?? "?"}`);
+  releaseSession(tabId, s, "kill");
   // a deliberately closed pane should not resurrect on next launch
   clearScrollback(tabId);
 }
@@ -1325,32 +1161,7 @@ export function unloadSession(tabId: string) {
   } catch {
     /* best-effort local snapshot; the agent journal remains authoritative */
   }
-  s.disposed = true;
-  sessions.delete(tabId);
-  clearActivity(tabId);
-  controlListeners.delete(tabId);
-  setPtyObservation(tabId);
-  s.compositionGuardCleanup?.();
-  s.pasteDedupeCleanup?.();
-  s.linkClickBridgeCleanup?.();
-  s.bufferRefreshCleanup?.();
-  if (s.fullRefreshFrame !== undefined) {
-    cancelAnimationFrame(s.fullRefreshFrame);
-    s.fullRefreshFrame = undefined;
-  }
-  s.glyphAtlasCleanup?.();
-  try {
-    s.pty.detach();
-  } catch {
-    /* already detached */
-  }
-  try {
-    s.webgl?.dispose();
-  } catch {
-    /* already disposed */
-  }
-  s.term.dispose();
-  s.el.remove();
+  releaseSession(tabId, s, "detach");
 }
 
 /**
@@ -1444,54 +1255,6 @@ export function pruneSessionsToWorkspaceProjection(): void {
 }
 
 /** Re-fit the currently mounted terminal (call on window resize). */
-export function fitSession(tabId: string) {
-  const s = sessions.get(tabId);
-  if (s && s.el.parentElement) {
-    try {
-      // Only resize when the proposed geometry actually differs, so we don't
-      // emit redundant PTY resizes (SIGWINCH) that make TUIs repaint.
-      const dims = s.pty.readOnly ? undefined : s.fit.proposeDimensions();
-      if (
-        dims &&
-        Number.isFinite(dims.cols) &&
-        Number.isFinite(dims.rows) &&
-        (dims.cols !== s.term.cols || dims.rows !== s.term.rows)
-      ) {
-        s.fit.fit();
-      }
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
-/** Decorations used to highlight search hits in the terminal viewport. */
-function searchDecorations() {
-  return {
-    decorations: {
-      matchBackground: "#7aa2f7",
-      matchOverviewRuler: "#7aa2f7",
-      activeMatchBackground: "#ff9e64",
-      activeMatchColorOverviewRuler: "#ff9e64",
-    },
-  };
-}
-
-/**
- * Serialize a tab's terminal buffer to clean plain text for the AI sidebar.
- * Returns "" when the session doesn't exist. Escapes/control chars are stripped
- * and the result is capped to the most recent `maxChars` (tail-biased, since
- * the newest output is the most relevant context).
- */
-export function getSessionText(tabId: string, maxChars = 12000): string {
-  const s = sessions.get(tabId);
-  if (!s || s.disposed) return "";
-  try {
-    return cleanTerminalText(s.serialize.serialize(), maxChars);
-  } catch {
-    return "";
-  }
-}
 
 /**
  * Scroll a pane's terminal to the bottom (newest output). Used when navigating
@@ -1559,137 +1322,6 @@ export async function pasteInto(tabId: string): Promise<void> {
   if (text) s.term.paste(text);
 }
 
-/** Result of an agent-run command: captured output plus the shell exit code. */
-export interface RunCommandResult {
-  output: string;
-  exitCode: number | null;
-  timedOut: boolean;
-}
-
-/**
- * Run a shell command in a pane on the AI agent's behalf and capture its
- * output. This is the P3 execution primitive: the command is injected straight
- * into the PTY, bracketed by a unique sentinel that also carries `$?`.
- * We tap `pty.onData` until the sentinel appears (or the timeout elapses),
- * then strip escapes, drop the echoed command + sentinel lines, and return the
- * middle. Best-effort by design — output may include prompt noise, which is
- * acceptable as an LLM tool result. The pure parsing lives in `agent-run.ts`.
- *
- * Safety is enforced by the caller (the sidebar shows an approval gate before
- * this is ever invoked); this function does not decide whether to run.
- */
-export async function runCommandInPane(
-  tabId: string,
-  command: string,
-  timeoutMs = 30000
-): Promise<RunCommandResult> {
-  const s = sessions.get(tabId);
-  if (!s || s.disposed || s.exited) {
-    return Promise.resolve({ output: "", exitCode: null, timedOut: false });
-  }
-  if (s.pty.readOnly) {
-    try {
-      await s.pty.takeControl();
-      fitSession(tabId);
-    } catch (error) {
-      return {
-        output: `Unable to take control of the remote workspace: ${String(error)}`,
-        exitCode: null,
-        timedOut: false,
-      };
-    }
-    if (s.pty.readOnly) {
-      return {
-        output: "Remote workspace is still read-only after taking control.",
-        exitCode: null,
-        timedOut: false,
-      };
-    }
-  }
-  const sentinel = makeSentinel();
-  const decoder = new TextDecoder();
-
-  return new Promise<RunCommandResult>((resolve) => {
-    let raw = "";
-    let settled = false;
-    let timer: number | undefined;
-
-    const finish = (result: RunCommandResult) => {
-      if (settled) return;
-      settled = true;
-      if (timer !== undefined) window.clearTimeout(timer);
-      try {
-        sub.dispose();
-      } catch {
-        /* already disposed */
-      }
-      resolve(result);
-    };
-
-    const sub = s.pty.onData((data: Uint8Array) => {
-      raw += decoder.decode(data, { stream: true });
-      const parsed = parseResult(stripAnsi(raw), sentinel, command);
-      if (parsed.done) {
-        finish({
-          output: parsed.output,
-          exitCode: parsed.exitCode,
-          timedOut: false,
-        });
-      }
-    });
-
-    timer = window.setTimeout(() => {
-      const parsed = parseResult(stripAnsi(raw), sentinel, command);
-      finish({
-        output: parsed.done
-          ? parsed.output
-          : scrubCommandEcho(stripAnsi(raw), command),
-        exitCode: parsed.exitCode,
-        timedOut: !parsed.done,
-      });
-    }, timeoutMs);
-
-    // Inject: run the command, then print the sentinel with its exit status.
-    try {
-      s.pty.write(`${command}\n${sentinelCommand(sentinel.marker)}\r`);
-    } catch {
-      finish({ output: "", exitCode: null, timedOut: false });
-    }
-  });
-}
-
-
-export function searchNext(tabId: string, query: string): boolean {
-  const s = sessions.get(tabId);
-  if (!s || s.disposed) return false;
-  try {
-    return s.search.findNext(query, searchDecorations());
-  } catch {
-    return false;
-  }
-}
-
-/** Find the previous occurrence of `query` in a tab's terminal. */
-export function searchPrevious(tabId: string, query: string): boolean {
-  const s = sessions.get(tabId);
-  if (!s || s.disposed) return false;
-  try {
-    return s.search.findPrevious(query, searchDecorations());
-  } catch {
-    return false;
-  }
-}
-
-/** Clear any active search highlight and refocus the terminal. */export function clearSearch(tabId: string) {
-  const s = sessions.get(tabId);
-  if (!s || s.disposed) return;
-  try {
-    s.search.clearDecorations();
-  } catch {
-    /* ignore */
-  }
-}
-
 /** Focus a tab's terminal (e.g. after closing the search box). */
 export function focusSession(tabId: string) {
   const s = sessions.get(tabId);
@@ -1704,9 +1336,12 @@ export function focusSession(tabId: string) {
 
 /** Snapshot every live session to storage. */
 export async function persistAllSessions(): Promise<void> {
-  await Promise.all(
-    Array.from(sessions, ([id, session]) => persist(id, session))
-  );
+  // One pane per task so several large serializations never form a single
+  // long main-thread stall.
+  for (const [id, session] of Array.from(sessions)) {
+    await persist(id, session);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
   await Promise.all(
     Array.from(sessions.values(), (session) => session.pty.flushCheckpoint())
   );
@@ -1776,7 +1411,7 @@ export async function addTabInheritingCwd(workspaceId: string) {
     const activeLeaf = findLeaf(activeTab.root, activeTab.activePaneId);
     if (real) {
       cwd = real;
-      store.updatePaneCwd(ws.id, activeTab.id, activeTab.activePaneId, real);
+      store.updatePaneCwd(ws.id, activeTab.id, activeTab.activePaneId, real, { sync: false });
     } else if (activeLeaf?.cwd && activeLeaf.cwd !== "~") {
       cwd = activeLeaf.cwd;
     } else if (activeTab.cwd && activeTab.cwd !== "~") {
@@ -1804,241 +1439,78 @@ function maybeInjectResume(s: Session) {
   }
 }
 
-/** Walk every live session, query its real cwd, and push it into the store. */
-let cwdSnapshotPromise: Promise<void> | null = null;
-export async function snapshotAllCwds() {
-  if (cwdSnapshotPromise) return cwdSnapshotPromise;
-  cwdSnapshotPromise = (async () => {
-    const paneIds = Array.from(sessions.keys());
-    const cwds = await Promise.all(paneIds.map(getSessionCwd));
-    for (let i = 0; i < paneIds.length; i++) {
-      const paneId = paneIds[i];
-      const cwd = cwds[i];
-      if (!cwd) continue;
-      recordPaneCwd(paneId, cwd);
+
+function clearPtyAgentSample(paneId: string, s: Session): void {
+  clearTimeout(s.ptyAgentSampleTimer);
+  s.ptyAgentSampleTimer = undefined;
+  s.ptyAgentPendingIdle = false;
+  setPtyObservation(paneId);
+}
+
+function syncPtyAgent(paneId: string, s: Session): void {
+  if (s.disposed || s.exited) return;
+  const agent = locatePane(paneId)?.leaf.agent;
+  if (s.ptyAgentKind === agent?.kind && s.ptyAgentInstance === agent?.instanceId) return;
+  clearPtyAgentSample(paneId, s);
+  s.ptyAgentKind = agent?.kind;
+  s.ptyAgentInstance = agent?.instanceId;
+  schedulePtyAgentSample(paneId, s);
+}
+
+function schedulePtyAgentSample(paneId: string, s: Session): void {
+  const kind = s.ptyAgentKind;
+  if (!kind || s.disposed || s.exited || s.ptyAgentSampleTimer !== undefined) return;
+  s.ptyAgentSampleTimer = setTimeout(() => {
+    s.ptyAgentSampleTimer = undefined;
+    if (s.term.modes.synchronizedOutputMode) {
+      schedulePtyAgentSample(paneId, s);
+      return;
     }
-  })().finally(() => {
-    cwdSnapshotPromise = null;
-  });
-  return cwdSnapshotPromise;
-}
-
-/**
- * Walk every live session, detect whether a coding agent (claude/codex/
- * opencode) is currently running in its shell, and persist enough to resume it
- * on next launch: the agent kind, the literal launch token the user typed
- * (preserving an alias), and the agent's current on-disk session id. Presence
- * and its process generation remain authoritative on the owner daemon.
- */
-let agentSnapshotPromise: Promise<void> | null = null;
-
-/**
- * Env-var name prefixes captured from the running agent process and replayed
- * on resume. Covers the keys an alias-style launcher typically sets to route
- * a coding agent at a custom endpoint / model — ANTHROPIC_* / CLAUDE_* for
- * Claude Code, CODEX_* / OPENAI_* for Codex (OpenAI compat), OPENCODE_* for
- * OpenCode. Captured values may include AUTH_TOKEN-style secrets; persisted at
- * the same security level as the user's shell-rc config.
- */
-const AGENT_ENV_PREFIXES = [
-  "ANTHROPIC_",
-  "CLAUDE_",
-  "CODEX_",
-  "OPENAI_",
-  "OPENCODE_",
-];
-
-function filterAgentEnv(
-  env: Record<string, string>
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(env)) {
-    if (AGENT_ENV_PREFIXES.some((p) => k.startsWith(p))) out[k] = v;
-  }
-  return out;
-}
-/** Keep local resume environment tied to the daemon's process generation. */
-export async function snapshotAllAgents() {
-  if (agentSnapshotPromise) return agentSnapshotPromise;
-  agentSnapshotPromise = (async () => {
-    const entries = Array.from(sessions.entries());
-    await Promise.all(
-      entries.map(async ([paneId, session]) => {
-        if (session.disposed || session.exited || session.pty.readOnly) return;
-        const located = locatePane(paneId);
-        const instanceId = located?.leaf.agent?.instanceId;
-        const sessionId = session.pty.sessionId;
-        if (!located || !sessionId || !instanceId) return;
-
-        const rawEnv = await paneAgentEnv(located.workspaceId, sessionId, instanceId);
-        if (!rawEnv || session.disposed || session.exited || session.pty.sessionId !== sessionId) return;
-        located.store.setPaneAgentEnv(
-          located.workspaceId,
-          located.tabId,
-          paneId,
-          instanceId,
-          filterAgentEnv(rawEnv)
-        );
-      })
-    );
-  })().finally(() => {
-    agentSnapshotPromise = null;
-  });
-  return agentSnapshotPromise;
-}
-
-/** Bumped on every applyAppearance call so a slow font-load from a stale call
- * can't overwrite a newer one (rapid font switching). */
-let applyAppearanceToken = 0;
-
-/**
- * Apply the current appearance settings to the app chrome and every live
- * terminal. Called whenever theme / font / font size changes so the update is
- * instant, without re-spawning shells.
- */
-export function applyAppearance(): Promise<void> {
-  const { theme, font, fontSize } = currentAppearance();
-  applyChromeVars(theme.palette);
-  applyDividerVars();
-  applyUiFontVar();
-  const xtermTheme = toXtermTheme(theme.palette);
-  const scrollback = resolveScrollback(
-    useSettingsStore.getState().scrollbackLines
-  );
-  const token = ++applyAppearanceToken;
-  return ensureTerminalFontLoaded(font.stack, fontSize).then(() => {
-    if (token !== applyAppearanceToken) return;
-    for (const [, s] of sessions) {
-      if (s.disposed) continue;
-      s.term.options.theme = xtermTheme;
-      s.term.options.fontFamily = font.stack;
-      s.term.options.fontSize = fontSize;
-      s.term.options.scrollback = scrollback;
-      // Detached xterm measurement elements report zero in WebKit. Defer those
-      // panes until attachSession puts them back in a measurable DOM tree.
-      measureTerminalFont(s);
-      try {
-        if (!s.pty.readOnly) s.fit.fit();
-      } catch {
-        /* not measurable while detached */
-      }
+    // The daemon owns titles. A cached title can belong to a previous process.
+    const observation = detectPtyAgent(kind, readAgentScreen(s.term));
+    const previous = useAgentPtyStore.getState().observations.get(paneId);
+    if (
+      previous?.state === "executing" && observation?.state === "waiting" &&
+      !s.ptyAgentPendingIdle
+    ) {
+      s.ptyAgentPendingIdle = true;
+      schedulePtyAgentSample(paneId, s);
+      return;
     }
-    // WebGL caches glyphs across terminals with equal render options. Clear
-    // every renderer only after all options and cell metrics are current.
-    clearAllTextureAtlases();
-  });
+    s.ptyAgentPendingIdle = false;
+    if (observation) setPtyObservation(paneId, { ...observation, instanceId: s.ptyAgentInstance });
+  }, AGENT_SCREEN_SAMPLE_MS);
 }
 
-/**
- * Invalidate every live terminal's WebGL glyph atlas so the next frame
- * re-rasterizes glyphs from scratch. xterm bakes glyphs into a GPU texture
- * atlas that it clears-and-rebuilds when it fills up (by design); on the
- * device-pixel-ratio changes below the cached atlas is addressed at the old
- * scale, so stale/misaligned glyphs render until something forces a full
- * redraw. Clearing the atlas here is that forced redraw. No-op on panes whose
- * WebGL addon was disposed after a context loss (they use the DOM renderer).
- */
-function clearAllTextureAtlases() {
-  clearTextureAtlases(
-    Array.from(sessions.values(), (s) => (s.disposed ? undefined : s.webgl))
-  );
-}
-
-/** Push divider width/color from settings onto CSS variables. */
-function applyDividerVars() {
-  if (typeof document === "undefined") return;
-  const { dividerWidth, dividerColor } = useSettingsStore.getState();
-  const r = document.documentElement.style;
-  r.setProperty("--divider-width", `${dividerWidth}px`);
-  r.setProperty("--divider-color", dividerColor);
-}
-
-/** Push the interface (app-chrome) font stack + size onto the --ui-font /
- * --ui-font-size CSS variables. */
-function applyUiFontVar() {
-  if (typeof document === "undefined") return;
-  const { uiFontId, uiFontSize } = useSettingsStore.getState();
-  const r = document.documentElement.style;
-  r.setProperty("--ui-font", getUiFont(uiFontId).stack);
-  r.setProperty("--ui-font-size", `${uiFontSize}px`);
-}
-
-// Autosave every 15s and flush once more right before the window goes away,
-// so a crash or hard-quit still leaves a recent snapshot to restore. Cwd is
-// captured on the same cadence so restoring a session lands in the directory
-// the user actually `cd`'d to, not the one the shell was originally spawned in.
 if (typeof window !== "undefined") {
-  window.setInterval(() => {
-    for (const [paneId, session] of sessions) {
-      if (session.disposed || session.exited) continue;
-      const agent = locatePane(paneId)?.leaf.agent;
-      const kind = agent?.kind;
-      if (!kind) {
-        setPtyObservation(paneId);
-        session.ptyAgentKind = undefined;
-        session.ptyAgentInstance = undefined;
-        session.ptyAgentPendingIdleAt = undefined;
-        continue;
-      }
-      if (session.ptyAgentInstance !== agent?.instanceId) {
-        session.ptyAgentInstance = agent?.instanceId;
-        session.ptyAgentDirty = true;
-        session.ptyAgentPendingIdleAt = undefined;
-        setPtyObservation(paneId);
-      }
-      if (session.term.modes.synchronizedOutputMode) continue;
-      if (session.ptyAgentKind === kind && session.ptyAgentDirty === false && session.ptyAgentPendingIdleAt === undefined) continue;
-      session.ptyAgentKind = kind;
-      session.ptyAgentDirty = false;
-      // Title ownership is resolved by the daemon; the cached title can belong
-      // to the preceding process while a new generation is being discovered.
-      const observation = detectPtyAgent(kind, readAgentScreen(session.term));
-      if (!observation) continue;
-      const previous = useAgentPtyStore.getState().observations.get(paneId);
-      if (previous?.state === "executing" && observation.state === "waiting") {
-        const now = performance.now();
-        if (session.ptyAgentPendingIdleAt === undefined) session.ptyAgentPendingIdleAt = now;
-        if (now - session.ptyAgentPendingIdleAt < 300) continue;
-      }
-      session.ptyAgentPendingIdleAt = undefined;
-      setPtyObservation(paneId, { ...observation, instanceId: agent?.instanceId });
-    }
-  }, 300);
+  let windowFocused = document.hasFocus();
+  const onWindowFocus = (focused: boolean) => {
+    windowFocused = focused;
+    updateWindowRenderMode(windowFocused);
+  };
+  window.addEventListener("focus", () => onWindowFocus(true));
+  window.addEventListener("blur", () => onWindowFocus(false));
+  document.addEventListener("visibilitychange", () => updateWindowRenderMode(windowFocused));
+  updateWindowRenderMode(windowFocused);
 
+  // Output schedules screen samples directly. Recheck agent generations only
+  // when the daemon or the user updates the workspace document.
+  useWorkspaceStore.subscribe((state, previous) => {
+    if (state.workspaces === previous.workspaces) return;
+    for (const [paneId, s] of sessions) syncPtyAgent(paneId, s);
+  });
+
+  // Keep checkpoints and agent resume metadata current for crash recovery.
   window.setInterval(() => {
     void persistAllSessions();
-    void snapshotAllCwds();
     void snapshotAllAgents();
   }, 15_000);
   window.addEventListener("beforeunload", () => {
     void persistAllSessions();
     // beforeunload can't await — fire-and-forget; we rely on the 15s tick to
     // catch the recent state in practice.
-    void snapshotAllCwds();
-    void snapshotAllAgents();
     void disconnectAllWorkspaceHosts();
   });
-
-  // Invalidate the WebGL glyph atlas whenever the device pixel ratio changes
-  // (window dragged between a Retina and non-Retina display, or an OS display-
-  // scale change). xterm's atlas is rasterized at the DPR that was live when a
-  // glyph was first cached; without this the GPU renderer keeps drawing those
-  // stale bitmaps at the wrong scale and glyphs render corrupted until an
-  // unrelated redraw heals them. `matchMedia('(resolution: Ndppx)')` fires only
-  // for the exact ratio it was created with, so re-arm after every change.
-  const watchDevicePixelRatio = () => {
-    const query = window.matchMedia(
-      `(resolution: ${window.devicePixelRatio}dppx)`
-    );
-    const onChange = () => {
-      clearAllTextureAtlases();
-      watchDevicePixelRatio();
-    };
-    // `once` so the stale query is discarded after it fires; a fresh one bound
-    // to the new ratio is created in onChange.
-    query.addEventListener("change", onChange, { once: true });
-  };
-  watchDevicePixelRatio();
 
   // Tauri's close event is async-capable. Intercept it once so we can flush the
   // current process cwd before the webview disappears; this closes the gap where
@@ -2046,6 +1518,8 @@ if (typeof window !== "undefined") {
   if (!isWeb) {
     try {
       const appWindow = getCurrentWindow();
+      // Native focus covers desktop WebViews that skip the DOM window event.
+      void appWindow.onFocusChanged(({ payload }) => onWindowFocus(payload)).catch(() => {});
       let closing = false;
       appWindow
         .onCloseRequested(async (event) => {
@@ -2053,9 +1527,17 @@ if (typeof window !== "undefined") {
           closing = true;
           event.preventDefault();
           try {
-            await Promise.all([snapshotAllCwds(), snapshotAllAgents()]);
-            await persistAllSessions();
+            // A half-dead SSH link must not keep the window open; the agent
+            // journal already holds everything a reconnect needs.
+            await Promise.race([
+              persistAllSessions(),
+              new Promise((resolve) => setTimeout(resolve, CLOSE_FLUSH_DEADLINE_MS)),
+            ]);
           } finally {
+            // destroy() tears the WebView down without beforeunload, so the
+            // debounced offline cache would lose its last half second.
+            flushWorkspacePersistence();
+            flushLogs();
             await appWindow.destroy();
           }
         })

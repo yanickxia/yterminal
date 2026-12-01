@@ -32,7 +32,7 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 # Async socket/SSH protocol and bounded channels. PTY read/write stay on
 # dedicated OS threads and child.wait() uses spawn_blocking, keeping blocking
 # syscalls off Tokio's worker pool.
-tokio = { version = "1", features = ["sync", "io-util", "io-std", "net", "process", "rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["sync", "io-util", "io-std", "net", "process", "rt-multi-thread", "macros", "time", "signal"] }
 # Compact binary protocol carried over SSH stdio / the local Unix socket.
 # CBOR preserves terminal byte chunks without JSON/base64 expansion.
 ciborium = "0.2"

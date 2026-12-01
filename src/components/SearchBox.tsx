@@ -1,10 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  searchNext,
-  searchPrevious,
-  clearSearch,
-  focusSession,
-} from "../lib/terminal-manager";
+import { searchNext, searchPrevious, clearSearch } from "../lib/terminal-commands";
+import { focusSession } from "../lib/terminal-manager";
 
 /**
  * Floating in-terminal search box (Cmd/Ctrl+F). Searches the scrollback of the

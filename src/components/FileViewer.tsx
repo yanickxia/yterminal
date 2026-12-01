@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useViewerStore } from "../stores/viewer-store";
 import { renderMarkdown, highlightCode } from "../lib/file-render";
+import { openRenderedLink } from "../lib/opener";
 import { basename } from "../lib/file-link-classify";
 import { clipboardWrite } from "../lib/clipboard";
 import { detectIsMac } from "../lib/link-modifier";
@@ -195,6 +196,7 @@ export function FileViewer({
         {!loading && !error && !raw && markdown && (
           <div
             className="file-viewer-markdown"
+            onClick={openRenderedLink}
             dangerouslySetInnerHTML={{ __html: html ?? "" }}
           />
         )}

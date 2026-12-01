@@ -122,6 +122,7 @@ describe("resolvePath", () => {
   });
   it("strips a trailing :line:col suffix", () => {
     expect(resolvePath("src/a.ts:42:9", "/proj")).toBe("/proj/src/a.ts");
+    expect(resolvePath("src/a.ts:42:9:", "/proj")).toBe("/proj/src/a.ts");
   });
 });
 
@@ -160,6 +161,13 @@ describe("findPathSpans", () => {
     const spans = findPathSpans("err at src/x.ts:42:9 here");
     expect(spans).toHaveLength(1);
     expect(spans[0].token).toBe("src/x.ts:42:9");
+  });
+  it("drops the colon a compiler prints after :line:col", () => {
+    const line = "src/x.ts:42:9: error: missing semicolon";
+    const spans = findPathSpans(line);
+    expect(spans.map((span) => span.token)).toEqual(["src/x.ts:42:9"]);
+    expect(line.slice(spans[0].start, spans[0].end)).toBe("src/x.ts:42:9");
+    expect(findPathSpans("main.py:12: warning")[0].token).toBe("main.py:12");
   });
   it("ignores web URLs and non-path words", () => {
     expect(findPathSpans("visit https://example.com today")).toEqual([]);

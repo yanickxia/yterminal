@@ -3,16 +3,17 @@
 // output as context. Markdown replies are rendered via the shared file-render
 // helper (sanitized), matching the built-in file viewer.
 //
-// Two modes: chat (streaming Q&A, with a Stop control) and agent (the model may
-// run shell commands in the active pane, each gated by an approval prompt).
+// Two modes: chat (streaming Q&A) and agent (the model may run shell commands
+// in the active pane, each gated by an approval prompt); Stop cancels either.
 
-import { useEffect, useRef, useState } from "react";
-import { useAiStore } from "../stores/ai-store";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { useAiStore, type ChatTurn } from "../stores/ai-store";
 import { useSettingsStore } from "../stores/settings-store";
 import { useWorkspaceStore } from "../stores/workspace-store";
 import { useLayoutStore } from "../stores/layout-store";
-import { getSessionText } from "../lib/terminal-manager";
-import { renderMarkdown } from "../lib/file-render";
+import { getSessionText } from "../lib/terminal-commands";
+import { renderModelMarkdown } from "../lib/file-render";
+import { openRenderedLink } from "../lib/opener";
 
 /** Resolve the active tab's active pane id, or null (no shell to read). */
 function activePaneId(): string | null {
@@ -22,6 +23,52 @@ function activePaneId(): string | null {
   if (!tab || tab.file) return null;
   return tab.activePaneId ?? null;
 }
+
+// Turns are immutable, so a finished message keeps its identity and skips both
+// the re-render and the Markdown parse while a later reply streams in.
+const ChatMessage = memo(function ChatMessage({ turn: t }: { turn: ChatTurn }) {
+  const html = useMemo(
+    () => (t.role === "assistant" && t.content ? renderModelMarkdown(t.content) : ""),
+    [t.role, t.content]
+  );
+  if (t.role === "tool") {
+    return (
+      <div className="ai-msg ai-msg-tool">
+        <div className="ai-tool-cmd">
+          <span className="ai-tool-prompt">$</span>
+          <code>{t.command}</code>
+          {typeof t.exitCode === "number" && (
+            <span
+              className={
+                "ai-tool-exit" + (t.exitCode === 0 ? "" : " ai-tool-exit-bad")
+              }
+            >
+              exit {t.exitCode}
+            </span>
+          )}
+        </div>
+        <pre className="ai-tool-output">{t.content}</pre>
+      </div>
+    );
+  }
+  return (
+    <div className={"ai-msg ai-msg-" + t.role + (t.error ? " ai-msg-error" : "")}>
+      {t.role === "assistant" ? (
+        t.pending && !t.content ? (
+          <span className="ai-msg-pending">…</span>
+        ) : (
+          <div
+            className="ai-msg-md"
+            onClick={openRenderedLink}
+            dangerouslySetInnerHTML={{ __html: html }}
+          />
+        )
+      ) : (
+        <div className="ai-msg-text">{t.content}</div>
+      )}
+    </div>
+  );
+});
 
 export function AiSidebar() {
   const turns = useAiStore((s) => s.turns);
@@ -125,49 +172,7 @@ export function AiSidebar() {
               : "Ask about your terminal output, errors, or commands."}
           </div>
         ) : (
-          turns.map((t) =>
-            t.role === "tool" ? (
-              <div key={t.id} className="ai-msg ai-msg-tool">
-                <div className="ai-tool-cmd">
-                  <span className="ai-tool-prompt">$</span>
-                  <code>{t.command}</code>
-                  {typeof t.exitCode === "number" && (
-                    <span
-                      className={
-                        "ai-tool-exit" +
-                        (t.exitCode === 0 ? "" : " ai-tool-exit-bad")
-                      }
-                    >
-                      exit {t.exitCode}
-                    </span>
-                  )}
-                </div>
-                <pre className="ai-tool-output">{t.content}</pre>
-              </div>
-            ) : (
-              <div
-                key={t.id}
-                className={
-                  "ai-msg ai-msg-" + t.role + (t.error ? " ai-msg-error" : "")
-                }
-              >
-                {t.role === "assistant" ? (
-                  t.pending && !t.content ? (
-                    <span className="ai-msg-pending">…</span>
-                  ) : (
-                    <div
-                      className="ai-msg-md"
-                      dangerouslySetInnerHTML={{
-                        __html: renderMarkdown(t.content),
-                      }}
-                    />
-                  )
-                ) : (
-                  <div className="ai-msg-text">{t.content}</div>
-                )}
-              </div>
-            )
-          )
+          turns.map((t) => <ChatMessage key={t.id} turn={t} />)
         )}
 
         {pendingApproval && (
@@ -220,7 +225,7 @@ export function AiSidebar() {
             }
           }}
         />
-        {sending && !agentMode ? (
+        {sending ? (
           <button className="ai-send-btn ai-stop-btn" onClick={stop}>
             Stop
           </button>
@@ -228,9 +233,9 @@ export function AiSidebar() {
           <button
             className="ai-send-btn"
             onClick={submit}
-            disabled={sending || !input.trim()}
+            disabled={!input.trim()}
           >
-            {sending ? "Working…" : "Send"}
+            Send
           </button>
         )}
       </div>

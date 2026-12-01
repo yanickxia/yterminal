@@ -20,6 +20,11 @@
   --ui-font-size: 13px;
 }
 
+:root[data-window-inactive] {
+  --attention-pulse-animation: none;
+  --agent-blink-animation: none;
+}
+
 @supports (color: color-mix(in srgb, black, white)) {
   :root {
     --chrome: color-mix(in srgb, var(--bg-dark) 88%, var(--bg-medium));
@@ -612,7 +617,7 @@ body {
   border-radius: 50%;
   background: #e0af68;
   flex: 0 0 auto;
-  animation: attention-pulse 1.4s ease-in-out infinite;
+  animation: var(--attention-pulse-animation, attention-pulse) 1.4s ease-in-out infinite;
 }
 .ws-attention-dot {
   margin-left: 4px;
@@ -642,7 +647,7 @@ body {
 }
 .ws-agent-status-dot.executing,
 .rail-agent-dot.executing {
-  animation: agent-blink 1s steps(2, jump-none) infinite;
+  animation: var(--agent-blink-animation, agent-blink) 1s steps(2, jump-none) infinite;
 }
 /* waiting — worked and is now silent, waiting for your input: steady, full
    brightness green so it reads as "it's your turn" (calmer than the amber
@@ -658,7 +663,7 @@ body {
 .ws-agent-status-dot.attention,
 .rail-agent-dot.attention {
   background: #e0af68;
-  animation: attention-pulse 1.4s ease-in-out infinite;
+  animation: var(--attention-pulse-animation, attention-pulse) 1.4s ease-in-out infinite;
 }
 .attention-chip-dot {
   width: 7px;
@@ -666,7 +671,7 @@ body {
   border-radius: 50%;
   background: #e0af68; /* amber "attention" pip */
   flex: 0 0 auto;
-  animation: attention-pulse 1.4s ease-in-out infinite;
+  animation: var(--attention-pulse-animation, attention-pulse) 1.4s ease-in-out infinite;
 }
 @keyframes attention-pulse {
   0%,
@@ -732,7 +737,7 @@ body {
 .ws-statusbar-attention {
   color: #e0af68;
   font-size: 10px;
-  animation: attention-pulse 1.4s ease-in-out infinite;
+  animation: var(--attention-pulse-animation, attention-pulse) 1.4s ease-in-out infinite;
 }
 .ws-statusbar-chips {
   display: inline-flex;
@@ -771,7 +776,7 @@ body {
 /* executing — the agent is streaming output right now: bright green, blinking. */
 .ws-agent-dot.executing {
   background: #9ece6a;
-  animation: agent-blink 1s steps(2, jump-none) infinite;
+  animation: var(--agent-blink-animation, agent-blink) 1s steps(2, jump-none) infinite;
 }
 /* waiting — worked, now silent, waiting for your input: steady bright green. */
 .ws-agent-dot.waiting {
@@ -786,7 +791,7 @@ body {
 /* attention — blocked waiting for the operator: amber, slow pulse. */
 .ws-agent-dot.attention {
   background: #e0af68;
-  animation: attention-pulse 1.4s ease-in-out infinite;
+  animation: var(--attention-pulse-animation, attention-pulse) 1.4s ease-in-out infinite;
 }
 @keyframes agent-blink {
   0% {
@@ -2040,7 +2045,7 @@ body {
   flex: none;
 }
 .remote-status.online { background: #53c77a; }
-.remote-status.connecting { background: #e3b341; animation: attention-pulse 1.2s infinite; }
+.remote-status.connecting { background: #e3b341; animation: var(--attention-pulse-animation, attention-pulse) 1.2s infinite; }
 .remote-status.error { background: #f06a6a; }
 .remote-error {
   color: #f06a6a;
@@ -2551,10 +2556,10 @@ body {
   background: #555;
   flex: none;
 }
-.agent-card-dot.executing { background: #2a4; animation: agent-blink 1.2s infinite; }
+.agent-card-dot.executing { background: #2a4; animation: var(--agent-blink-animation, agent-blink) 1.2s infinite; }
 .agent-card-dot.waiting   { background: #6f6; }
 .agent-card-dot.idle      { background: #555; }
-.agent-card-dot.attention { background: #e90; animation: attention-pulse 1.2s infinite; }
+.agent-card-dot.attention { background: #e90; animation: var(--attention-pulse-animation, attention-pulse) 1.2s infinite; }
 .agent-card-kind { font-weight: 600; }
 .agent-card-ws { margin-left: auto; color: var(--fg-dim, #888); }
 .agent-card-ws-icon { margin-right: 3px; }
@@ -2632,7 +2637,7 @@ body {
 .agents-sidebar-state.executing { color: #65c89b; }
 .agents-sidebar-state.attention { color: #e8bd70; }
 .agents-sidebar-state.waiting { color: #9ab6f5; }
-.agents-sidebar-state.executing .agents-sidebar-dot { animation: agent-blink 1.5s ease-in-out infinite; }
+.agents-sidebar-state.executing .agents-sidebar-dot { animation: var(--agent-blink-animation, agent-blink) 1.5s ease-in-out infinite; }
 .agents-sidebar-empty { padding: 5px 10px 10px; font-size: 11px; line-height: 1.6; color: var(--fg-dim); }
 .ws-agent-status-dot.unknown, .rail-agent-dot.unknown, .ws-agent-dot.unknown, .agent-card-dot.unknown { background: var(--fg-dim); opacity: .5; animation: none; }
 .agent-card.unknown { border-left-color: var(--fg-dim); }

@@ -16,7 +16,6 @@
         { "url": "https://*" },
         { "url": "http://*" }
       ]
-    },
-    "opener:allow-open-path"
+    }
   ]
 }

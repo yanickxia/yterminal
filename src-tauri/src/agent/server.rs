@@ -1,16 +1,16 @@
 use super::host_services;
 use super::paths;
 use super::repository::{AgentRepository, WorkspaceRepoError};
-use super::session_manager::{SessionManager, SpawnRequest};
+use super::session_manager::{SessionManager, SpawnRequest, WorkspaceUpdate};
 use crate::remote_protocol::{
     read_frame_async, write_frame_async, AgentHello, ClientHello, EventBody, EventFrame,
-    RemoteError, RequestBody, ResponseBody, ResponseFrame, WireMessage, MAX_CHECKPOINT_CHUNK_BYTES,
-    PROTOCOL_MAX, PROTOCOL_MIN,
+    PaneRuntimeUpdate, RemoteError, RequestBody, RequestFrame, ResponseBody, ResponseFrame,
+    WireMessage, CAP_PANE_RUNTIME, MAX_CHECKPOINT_CHUNK_BYTES, PROTOCOL_MAX, PROTOCOL_MIN,
 };
-use crate::workspace::WorkspaceOperation;
+use crate::workspace::{WorkspaceDocument, WorkspaceOperation};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -21,6 +21,9 @@ const CONTROL_TTL: Duration = Duration::from_secs(15);
 const MAX_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const CLIENT_QUEUE_CAPACITY: usize = 512;
 const CLIENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Requests queued behind one busy session or workspace before the client is
+/// told to back off.
+const MAX_LANE_PENDING: usize = 4096;
 
 struct ControlLease {
     controller_client_id: String,
@@ -35,28 +38,58 @@ struct CheckpointUpload {
     bytes: Vec<u8>,
 }
 
+type Uploads = Mutex<HashMap<String, CheckpointUpload>>;
+
+struct ClientHandle {
+    sender: mpsc::Sender<WireMessage>,
+    /// Whether the client understands `PaneRuntimeChanged`.
+    pane_runtime: bool,
+}
+
 struct AgentState {
     hello: AgentHello,
     repository: Arc<AgentRepository>,
     sessions: SessionManager,
-    clients: Mutex<HashMap<String, mpsc::Sender<WireMessage>>>,
+    clients: Mutex<HashMap<String, ClientHandle>>,
     controls: Mutex<HashMap<String, ControlLease>>,
     next_lease_epoch: Mutex<u64>,
     draining: AtomicBool,
     shutdown: Arc<Notify>,
 }
 
+/// Run blocking SQLite work on the blocking pool. The main connection's mutex
+/// is shared with the OSC/cwd and observation threads, so calling it on a
+/// Tokio worker could stall unrelated clients for the full busy timeout.
+async fn repo<T: Send + 'static>(
+    state: &AgentState,
+    f: impl FnOnce(&AgentRepository) -> T + Send + 'static,
+) -> Result<T, RemoteError> {
+    let repository = state.repository.clone();
+    tokio::task::spawn_blocking(move || f(&repository))
+        .await
+        .map_err(host_task_error)
+}
+
 impl AgentState {
     async fn broadcast(&self, message: WireMessage) {
+        self.broadcast_where(|_| true, message).await;
+    }
+
+    async fn broadcast_where(&self, include: impl Fn(&ClientHandle) -> bool, message: WireMessage) {
         let mut clients = self.clients.lock().await;
         let mut slow = Vec::new();
-        clients.retain(|_, sender| match sender.try_send(message.clone()) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                slow.push(sender.clone());
-                false
+        clients.retain(|_, client| {
+            if !include(client) {
+                return true;
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            match client.sender.try_send(message.clone()) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    slow.push(client.sender.clone());
+                    false
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            }
         });
         drop(clients);
         for sender in slow {
@@ -75,14 +108,63 @@ impl AgentState {
         }
     }
 
+    async fn broadcast_workspace(&self, mut workspace: WorkspaceDocument) {
+        self.sessions.decorate(&mut workspace);
+        self.broadcast(WireMessage::Event(EventFrame {
+            body: EventBody::WorkspaceChanged { workspace },
+        }))
+        .await;
+    }
+
+    /// Current clients get the compact runtime event. Older clients only know
+    /// documents, so they receive the decorated document again under its
+    /// unchanged revision — at most once per flush window.
+    async fn broadcast_runtime(&self, workspace_id: String, panes: Vec<PaneRuntimeUpdate>) {
+        let has_legacy = self
+            .clients
+            .lock()
+            .await
+            .values()
+            .any(|client| !client.pane_runtime);
+        self.broadcast_where(
+            |client| client.pane_runtime,
+            WireMessage::Event(EventFrame {
+                body: EventBody::PaneRuntimeChanged {
+                    workspace_id: workspace_id.clone(),
+                    panes,
+                },
+            }),
+        )
+        .await;
+        if !has_legacy {
+            return;
+        }
+        let Ok(Ok(mut workspace)) = repo(self, move |repository| {
+            repository.get_workspace(&workspace_id)
+        })
+        .await
+        else {
+            return;
+        };
+        self.sessions.decorate(&mut workspace);
+        self.broadcast_where(
+            |client| !client.pane_runtime,
+            WireMessage::Event(EventFrame {
+                body: EventBody::WorkspaceChanged { workspace },
+            }),
+        )
+        .await;
+    }
+
     async fn acquire_control(
         &self,
         client_id: &str,
         workspace_id: &str,
         force: bool,
     ) -> Result<u64, RemoteError> {
-        self.repository
-            .get_workspace(workspace_id)
+        let id = workspace_id.to_string();
+        repo(self, move |repository| repository.get_workspace(&id))
+            .await?
             .map_err(workspace_error)?;
         let now = Instant::now();
         let mut controls = self.controls.lock().await;
@@ -254,10 +336,20 @@ pub async fn run_daemon(
     socket_path: Option<PathBuf>,
     database_path: Option<PathBuf>,
 ) -> Result<(), String> {
+    let default_socket = socket_path.is_none();
     let socket_path = socket_path.unwrap_or_else(paths::socket_path);
     let database_path = database_path.unwrap_or_else(paths::database_path);
+    let _instance = paths::InstanceLock::acquire(&database_path)?;
+    if default_socket {
+        refuse_beside_legacy_daemon().await?;
+    }
     prepare_socket(&socket_path).await?;
-    let repository = Arc::new(AgentRepository::open(&database_path)?);
+    let open_path = database_path.clone();
+    let repository = Arc::new(
+        tokio::task::spawn_blocking(move || AgentRepository::open(&open_path))
+            .await
+            .map_err(|error| format!("open agent database: {error}"))??,
+    );
     let device_id = repository.device_id()?;
     let sessions = SessionManager::new(repository.clone());
     let state = Arc::new(AgentState {
@@ -274,6 +366,7 @@ pub async fn run_daemon(
                 "checkpoint_v1".into(),
                 "control_lease_v1".into(),
                 "maintenance_v1".into(),
+                CAP_PANE_RUNTIME.into(),
             ],
         },
         repository,
@@ -299,12 +392,14 @@ pub async fn run_daemon(
     tokio::spawn(async move {
         loop {
             match workspace_updates.recv().await {
-                Ok(workspace) => {
-                    workspace_state
-                        .broadcast(WireMessage::Event(EventFrame {
-                            body: EventBody::WorkspaceChanged { workspace },
-                        }))
-                        .await;
+                Ok(WorkspaceUpdate::Document(workspace)) => {
+                    workspace_state.broadcast_workspace(workspace).await;
+                }
+                Ok(WorkspaceUpdate::Runtime {
+                    workspace_id,
+                    panes,
+                }) => {
+                    workspace_state.broadcast_runtime(workspace_id, panes).await;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -321,6 +416,11 @@ pub async fn run_daemon(
         }
     });
 
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate =
+        signal(SignalKind::terminate()).map_err(|e| format!("install SIGTERM handler: {e}"))?;
+    let mut interrupt =
+        signal(SignalKind::interrupt()).map_err(|e| format!("install SIGINT handler: {e}"))?;
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -333,19 +433,26 @@ pub async fn run_daemon(
                     }
                 });
             }
-            _ = state.shutdown.notified() => {
-                let _ = std::fs::remove_file(&socket_path);
-                return Ok(());
-            }
+            _ = state.shutdown.notified() => break,
+            // Service managers stop the daemon with SIGTERM (restart,
+            // hot-restart, docker stop). Commit queued journal chunks first so
+            // the successor inherits the complete screen.
+            _ = terminate.recv() => break,
+            _ = interrupt.recv() => break,
         }
     }
+    if let Err(error) = state.repository.flush().await {
+        eprintln!("yterminal-agent journal flush failed: {error}");
+    }
+    let _ = std::fs::remove_file(&socket_path);
+    Ok(())
 }
 
 pub async fn connect_stdio(socket_path: Option<PathBuf>) -> Result<(), String> {
-    let path = socket_path.unwrap_or_else(paths::socket_path);
-    let stream = UnixStream::connect(&path)
-        .await
-        .map_err(|e| format!("connect agent socket {}: {e}", path.display()))?;
+    let stream = match socket_path {
+        Some(path) => paths::connect_private(&path).await?,
+        None => paths::connect_default().await?,
+    };
     let (mut socket_reader, mut socket_writer) = stream.into_split();
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -375,6 +482,61 @@ pub async fn connect_stdio(socket_path: Option<PathBuf>) -> Result<(), String> {
     }
 }
 
+/// Requests sharing a lane run in order; different lanes run concurrently.
+/// A long attach replay or a program that stops reading its input therefore
+/// only delays its own session, not every pane on the connection.
+struct Lane {
+    tx: mpsc::UnboundedSender<RequestFrame>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Lane {
+    fn spawn(
+        state: Arc<AgentState>,
+        client_id: String,
+        outgoing: mpsc::Sender<WireMessage>,
+        uploads: Arc<Uploads>,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel::<RequestFrame>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let lane_pending = pending.clone();
+        tokio::spawn(async move {
+            while let Some(request) = rx.recv().await {
+                let result =
+                    handle_request(&state, &client_id, &outgoing, &uploads, request.body).await;
+                lane_pending.fetch_sub(1, Ordering::AcqRel);
+                if !send_response(&outgoing, request.request_id, result).await {
+                    break;
+                }
+            }
+        });
+        Self { tx, pending }
+    }
+}
+
+fn request_lane(request: &RequestBody) -> String {
+    match request {
+        RequestBody::AttachSession { session_id, .. }
+        | RequestBody::DetachSession { session_id }
+        | RequestBody::Input { session_id, .. }
+        | RequestBody::Resize { session_id, .. }
+        | RequestBody::KillSession { session_id, .. }
+        | RequestBody::CheckpointBegin { session_id, .. }
+        | RequestBody::CheckpointChunk { session_id, .. }
+        | RequestBody::CheckpointEnd { session_id } => format!("session:{session_id}"),
+        RequestBody::GetWorkspace { workspace_id }
+        | RequestBody::ApplyWorkspaceOp { workspace_id, .. }
+        | RequestBody::DeleteWorkspace { workspace_id, .. }
+        | RequestBody::SpawnSession { workspace_id, .. }
+        | RequestBody::AcquireControl { workspace_id, .. }
+        | RequestBody::ReleaseControl { workspace_id, .. }
+        | RequestBody::ControlHeartbeat { workspace_id, .. } => {
+            format!("workspace:{workspace_id}")
+        }
+        _ => "global".into(),
+    }
+}
+
 async fn handle_client(mut stream: UnixStream, state: Arc<AgentState>) -> Result<(), String> {
     let hello: WireMessage = read_frame_async(&mut stream)
         .await
@@ -384,6 +546,7 @@ async fn handle_client(mut stream: UnixStream, state: Arc<AgentState>) -> Result
         protocol_min,
         protocol_max,
         client_id,
+        capabilities,
         ..
     } = match hello {
         WireMessage::ClientHello(hello) => hello,
@@ -412,11 +575,13 @@ async fn handle_client(mut stream: UnixStream, state: Arc<AgentState>) -> Result
 
     let (mut reader, mut writer) = stream.into_split();
     let (outgoing, mut outgoing_rx) = mpsc::channel::<WireMessage>(CLIENT_QUEUE_CAPACITY);
-    state
-        .clients
-        .lock()
-        .await
-        .insert(client_id.clone(), outgoing.clone());
+    state.clients.lock().await.insert(
+        client_id.clone(),
+        ClientHandle {
+            sender: outgoing.clone(),
+            pane_runtime: capabilities.iter().any(|value| value == CAP_PANE_RUNTIME),
+        },
+    );
     let writer_task = tokio::spawn(async move {
         while let Some(message) = outgoing_rx.recv().await {
             write_frame_async(&mut writer, &message)
@@ -426,7 +591,8 @@ async fn handle_client(mut stream: UnixStream, state: Arc<AgentState>) -> Result
         Ok::<(), String>(())
     });
 
-    let mut uploads: HashMap<String, CheckpointUpload> = HashMap::new();
+    let uploads: Arc<Uploads> = Arc::new(Mutex::new(HashMap::new()));
+    let mut lanes: HashMap<String, Lane> = HashMap::new();
     let read_result = loop {
         let message: WireMessage = match read_frame_async(&mut reader).await {
             Ok(Some(message)) => message,
@@ -441,13 +607,13 @@ async fn handle_client(mut stream: UnixStream, state: Arc<AgentState>) -> Result
             let concurrent_state = state.clone();
             let concurrent_client_id = client_id.clone();
             let concurrent_outgoing = outgoing.clone();
+            let concurrent_uploads = uploads.clone();
             tokio::spawn(async move {
-                let mut no_uploads = HashMap::new();
                 let result = handle_request(
                     &concurrent_state,
                     &concurrent_client_id,
                     &concurrent_outgoing,
-                    &mut no_uploads,
+                    &concurrent_uploads,
                     request.body,
                 )
                 .await;
@@ -455,13 +621,33 @@ async fn handle_client(mut stream: UnixStream, state: Arc<AgentState>) -> Result
             });
             continue;
         }
-        let result =
-            handle_request(&state, &client_id, &outgoing, &mut uploads, request.body).await;
-        if !send_response(&outgoing, request.request_id, result).await {
+        let lane = lanes
+            .entry(request_lane(&request.body))
+            .or_insert_with(|| {
+                Lane::spawn(
+                    state.clone(),
+                    client_id.clone(),
+                    outgoing.clone(),
+                    uploads.clone(),
+                )
+            });
+        if lane.pending.load(Ordering::Acquire) >= MAX_LANE_PENDING {
+            let busy = Err(RemoteError::retryable(
+                "too_many_pending_requests",
+                "the agent is still processing earlier requests for this target",
+            ));
+            if !send_response(&outgoing, request.request_id, busy).await {
+                break Ok(());
+            }
+            continue;
+        }
+        lane.pending.fetch_add(1, Ordering::AcqRel);
+        if lane.tx.send(request).is_err() {
             break Ok(());
         }
     };
 
+    drop(lanes);
     state.release_client(&client_id).await;
     drop(outgoing);
     writer_task.abort();
@@ -499,21 +685,24 @@ async fn send_response(
     )
 }
 
+fn decorated(state: &AgentState, mut workspace: WorkspaceDocument) -> WorkspaceDocument {
+    state.sessions.decorate(&mut workspace);
+    workspace
+}
+
 async fn handle_request(
     state: &Arc<AgentState>,
     client_id: &str,
     outgoing: &mpsc::Sender<WireMessage>,
-    uploads: &mut HashMap<String, CheckpointUpload>,
+    uploads: &Uploads,
     request: RequestBody,
 ) -> Result<ResponseBody, RemoteError> {
     match request {
         RequestBody::Ping => Ok(ResponseBody::Pong),
         RequestBody::AgentStatus => {
             let running_sessions = state.sessions.running_count().await;
-            let repository = state.repository.clone();
-            let diagnostics = tokio::task::spawn_blocking(move || repository.diagnostics())
-                .await
-                .map_err(host_task_error)?
+            let diagnostics = repo(state, |repository| repository.diagnostics())
+                .await?
                 .map_err(|error| RemoteError::new("diagnostics_failed", error))?;
             Ok(ResponseBody::AgentStatus {
                 draining: state.draining.load(Ordering::Relaxed),
@@ -550,47 +739,53 @@ async fn handle_request(
             Ok(ResponseBody::Ack)
         }
         RequestBody::ListWorkspaces => {
-            let workspaces = state
-                .repository
-                .list_workspaces()
+            let workspaces = repo(state, |repository| repository.list_workspaces())
+                .await?
                 .map_err(workspace_error)?;
-            Ok(ResponseBody::Workspaces { workspaces })
+            Ok(ResponseBody::Workspaces {
+                workspaces: workspaces
+                    .into_iter()
+                    .map(|workspace| decorated(state, workspace))
+                    .collect(),
+            })
         }
         RequestBody::GetWorkspace { workspace_id } => {
-            let workspace = state
-                .repository
-                .get_workspace(&workspace_id)
+            let workspace = repo(state, move |repository| repository.get_workspace(&workspace_id))
+                .await?
                 .map_err(workspace_error)?;
-            Ok(ResponseBody::Workspace { workspace })
+            Ok(ResponseBody::Workspace {
+                workspace: decorated(state, workspace),
+            })
         }
         RequestBody::ImportWorkspaces { workspaces } => {
-            state
-                .repository
-                .import_workspaces(workspaces)
+            repo(state, move |repository| repository.import_workspaces(workspaces))
+                .await?
                 .map_err(workspace_error)?;
             // Bind any daemon-owned sessions that were spawned before the
             // one-time frontend import completed.
             for session in state.sessions.list().await {
                 if session.state == crate::remote_protocol::SessionState::Running {
-                    if let Ok(workspace) = state.repository.apply_workspace_operation_internal(
-                        &session.workspace_id,
-                        WorkspaceOperation::BindSession {
-                            pane_id: session.pane_id,
-                            session_id: session.session_id,
-                        },
-                    ) {
-                        state
-                            .broadcast(WireMessage::Event(EventFrame {
-                                body: EventBody::WorkspaceChanged { workspace },
-                            }))
-                            .await;
+                    let bound = repo(state, move |repository| {
+                        repository.apply_workspace_operation_internal(
+                            &session.workspace_id,
+                            WorkspaceOperation::BindSession {
+                                pane_id: session.pane_id,
+                                session_id: session.session_id,
+                            },
+                        )
+                    })
+                    .await?;
+                    if let Ok(workspace) = bound {
+                        state.broadcast_workspace(workspace).await;
                     }
                 }
             }
-            let workspaces = state
-                .repository
-                .list_workspaces()
-                .map_err(workspace_error)?;
+            let workspaces = repo(state, |repository| repository.list_workspaces())
+                .await?
+                .map_err(workspace_error)?
+                .into_iter()
+                .map(|workspace| decorated(state, workspace))
+                .collect::<Vec<_>>();
             for workspace in &workspaces {
                 state
                     .broadcast(WireMessage::Event(EventFrame {
@@ -603,18 +798,13 @@ async fn handle_request(
             Ok(ResponseBody::Workspaces { workspaces })
         }
         RequestBody::CreateWorkspace { workspace } => {
-            let workspace = state
-                .repository
-                .create_workspace(workspace)
+            let workspace = repo(state, move |repository| repository.create_workspace(workspace))
+                .await?
                 .map_err(workspace_error)?;
-            state
-                .broadcast(WireMessage::Event(EventFrame {
-                    body: EventBody::WorkspaceChanged {
-                        workspace: workspace.clone(),
-                    },
-                }))
-                .await;
-            Ok(ResponseBody::Workspace { workspace })
+            state.broadcast_workspace(workspace.clone()).await;
+            Ok(ResponseBody::Workspace {
+                workspace: decorated(state, workspace),
+            })
         }
         RequestBody::ApplyWorkspaceOp {
             workspace_id,
@@ -625,38 +815,53 @@ async fn handle_request(
             state
                 .validate_control(client_id, &workspace_id, lease_epoch, false)
                 .await?;
-            let before = state
-                .repository
-                .get_workspace(&workspace_id)
-                .map_err(workspace_error)?;
-            let removed_panes = match &operation {
-                WorkspaceOperation::ClosePane { pane_id, .. } => vec![pane_id.clone()],
-                WorkspaceOperation::RemoveTab { tab_id } => before.pane_ids_for_tab(tab_id),
-                _ => Vec::new(),
-            };
-            let workspace = state
-                .repository
-                .apply_workspace_operation(&workspace_id, base_revision, operation)
-                .map_err(workspace_error)?;
-            if !removed_panes.is_empty() {
+            if state
+                .sessions
+                .apply_runtime_operation(&workspace_id, &operation)
+            {
+                // Runtime observations never advance the revision.
+                let id = workspace_id.clone();
+                let workspace = repo(state, move |repository| repository.get_workspace(&id))
+                    .await?
+                    .map_err(workspace_error)?;
+                return Ok(ResponseBody::Workspace {
+                    workspace: decorated(state, workspace),
+                });
+            }
+            let id = workspace_id.clone();
+            let (before, workspace) = repo(state, move |repository| {
+                let before = repository.get_workspace(&id)?;
+                let removed_panes = match &operation {
+                    WorkspaceOperation::ClosePane { pane_id, .. } => vec![pane_id.clone()],
+                    WorkspaceOperation::RemoveTab { tab_id } => before.pane_ids_for_tab(tab_id),
+                    _ => Vec::new(),
+                };
+                let workspace =
+                    repository.apply_workspace_operation(&id, base_revision, operation)?;
+                Ok::<_, WorkspaceRepoError>(((before.revision, removed_panes), workspace))
+            })
+            .await?
+            .map_err(workspace_error)?;
+            let (before_revision, removed_panes) = before;
+            if !removed_panes.is_empty() && workspace.revision != before_revision {
                 let _ = state
                     .sessions
                     .terminate_panes(&workspace_id, &removed_panes)
                     .await;
+                state.sessions.forget_panes(&workspace_id, &removed_panes);
                 state
                     .repository
                     .purge_panes(workspace_id.clone(), removed_panes)
                     .await
                     .map_err(|error| RemoteError::new("session_purge_failed", error))?;
             }
-            state
-                .broadcast(WireMessage::Event(EventFrame {
-                    body: EventBody::WorkspaceChanged {
-                        workspace: workspace.clone(),
-                    },
-                }))
-                .await;
-            Ok(ResponseBody::Workspace { workspace })
+            // A no-op (same name, same order, …) changes nothing for anyone.
+            if workspace.revision != before_revision {
+                state.broadcast_workspace(workspace.clone()).await;
+            }
+            Ok(ResponseBody::Workspace {
+                workspace: decorated(state, workspace),
+            })
         }
         RequestBody::DeleteWorkspace {
             workspace_id,
@@ -671,10 +876,11 @@ async fn handle_request(
                 .purge_workspace(workspace_id.clone())
                 .await
                 .map_err(|error| RemoteError::new("session_purge_failed", error))?;
-            state
-                .repository
-                .delete_workspace(&workspace_id)
+            let id = workspace_id.clone();
+            repo(state, move |repository| repository.delete_workspace(&id))
+                .await?
                 .map_err(workspace_error)?;
+            state.sessions.forget_workspace(&workspace_id);
             state
                 .broadcast(WireMessage::Event(EventFrame {
                     body: EventBody::WorkspaceRemoved {
@@ -792,20 +998,17 @@ async fn handle_request(
             // the pane. The repository now uses BEGIN IMMEDIATE so a busy
             // journal writer no longer forces a SQLITE_BUSY here; if binding
             // still fails, surface it rather than returning a broken session.
-            match state.repository.apply_workspace_operation_internal(
-                &workspace_id,
-                WorkspaceOperation::BindSession {
-                    pane_id: pane_id.clone(),
-                    session_id: session_id.clone(),
-                },
-            ) {
-                Ok(workspace) => {
-                    state
-                        .broadcast(WireMessage::Event(EventFrame {
-                            body: EventBody::WorkspaceChanged { workspace },
-                        }))
-                        .await;
-                }
+            let bind = WorkspaceOperation::BindSession {
+                pane_id: pane_id.clone(),
+                session_id: session_id.clone(),
+            };
+            let id = workspace_id.clone();
+            match repo(state, move |repository| {
+                repository.apply_workspace_operation_internal(&id, bind)
+            })
+            .await?
+            {
+                Ok(workspace) => state.broadcast_workspace(workspace).await,
                 Err(error) => {
                     let _ = state.sessions.kill(&session_id).await;
                     return Err(RemoteError::new(
@@ -921,13 +1124,17 @@ async fn handle_request(
             state
                 .validate_control(client_id, &workspace, lease_epoch, false)
                 .await?;
-            uploads.insert(
+            uploads.lock().await.insert(
                 session_id,
                 CheckpointUpload {
                     lease_epoch,
                     through_seq,
                     total_bytes,
-                    bytes: Vec::with_capacity(total_bytes as usize),
+                    // Grow with the received chunks; a declared size is not
+                    // proof the client will actually send that much.
+                    bytes: Vec::with_capacity(
+                        (total_bytes as usize).min(4 * MAX_CHECKPOINT_CHUNK_BYTES),
+                    ),
                 },
             );
             Ok(ResponseBody::Ack)
@@ -939,6 +1146,7 @@ async fn handle_request(
                     bytes.len().to_string(),
                 ));
             }
+            let mut uploads = uploads.lock().await;
             let upload = uploads
                 .get_mut(&session_id)
                 .ok_or_else(|| RemoteError::new("checkpoint_not_started", &session_id))?;
@@ -950,6 +1158,8 @@ async fn handle_request(
         }
         RequestBody::CheckpointEnd { session_id } => {
             let upload = uploads
+                .lock()
+                .await
                 .remove(&session_id)
                 .ok_or_else(|| RemoteError::new("checkpoint_not_started", &session_id))?;
             if upload.bytes.len() as u64 != upload.total_bytes {
@@ -1032,14 +1242,7 @@ fn truncate_utf8(mut value: String, max_bytes: usize) -> String {
 
 async fn prepare_socket(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create socket dir {}: {e}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("chmod socket dir {}: {e}", parent.display()))?;
-        }
+        paths::ensure_private_dir(parent)?;
     }
     if path.exists() {
         match UnixStream::connect(path).await {
@@ -1047,6 +1250,21 @@ async fn prepare_socket(path: &Path) -> Result<(), String> {
             Err(_) => std::fs::remove_file(path)
                 .map_err(|e| format!("remove stale socket {}: {e}", path.display()))?,
         }
+    }
+    Ok(())
+}
+
+/// A daemon from before the socket move still serves its sessions at the old
+/// path. Starting a second one would split clients between two owners.
+async fn refuse_beside_legacy_daemon() -> Result<(), String> {
+    let Some(legacy) = paths::legacy_socket_path() else {
+        return Ok(());
+    };
+    if paths::connect_private(&legacy).await.is_ok() {
+        return Err(format!(
+            "an older yterminal-agent is still running at {}; restart it with `yterminal-agent restart` (or hot-restart) to upgrade",
+            legacy.display()
+        ));
     }
     Ok(())
 }
@@ -1438,7 +1656,13 @@ mod tests {
                 result: Ok(ResponseBody::Pong),
             }))
             .unwrap();
-        state.clients.lock().await.insert("slow".into(), slow_tx);
+        state.clients.lock().await.insert(
+            "slow".into(),
+            ClientHandle {
+                sender: slow_tx,
+                pane_runtime: true,
+            },
+        );
         state
             .broadcast(WireMessage::Response(ResponseFrame {
                 request_id: 2,

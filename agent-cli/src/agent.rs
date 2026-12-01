@@ -1,5 +1,4 @@
-#[path = "../../src-tauri/src/agent/host_services.rs"]
-pub mod host_services;
+pub use crate::host_services;
 
 #[path = "../../src-tauri/src/agent/osc.rs"]
 pub mod osc;

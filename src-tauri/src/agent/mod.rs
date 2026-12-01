@@ -1,5 +1,5 @@
 pub mod agent_status;
-pub mod host_services;
+pub use crate::host_services;
 pub mod osc;
 pub mod paths;
 pub mod process_termination;

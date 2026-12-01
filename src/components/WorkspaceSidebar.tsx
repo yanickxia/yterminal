@@ -1,13 +1,13 @@
-import { useState, useRef, type MouseEvent } from "react";
+import { lazy, Suspense, useState, useRef, type MouseEvent } from "react";
 import { useWorkspaceStore } from "../stores/workspace-store";
 import { useAiStore } from "../stores/ai-store";
 import { useGitStore } from "../stores/git-store";
 import { useLayoutStore } from "../stores/layout-store";
 import { useAttentionStore, clearAttentionMany } from "../stores/attention-store";
 import { useAgentPtyStore } from "../stores/agent-pty-store";
+import { usePaneRuntimeStore } from "../stores/pane-runtime-store";
 import { tabsNeedingAttention } from "../lib/attention";
 import { workspacesAgentStatus } from "../lib/workspace-agents";
-import { SettingsPanel } from "./SettingsPanel";
 import { AgentsSidebar } from "./AgentsSidebar";
 import { EmojiPicker } from "./EmojiPicker";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
@@ -24,6 +24,11 @@ import {
   pauseRemoteHost,
   reconnectRemoteHost,
 } from "../lib/remote-host-manager";
+
+// Settings opens rarely, so its editors stay out of the startup bundle.
+const SettingsPanel = lazy(() =>
+  import("./SettingsPanel").then((m) => ({ default: m.SettingsPanel }))
+);
 
 /** Glyph shown in the collapsed rail: the emoji icon, else the first letter. */
 function railGlyph(name: string, icon?: string): string {
@@ -106,10 +111,8 @@ export function WorkspaceSidebar({
   for (const e of attentionEntries) {
     attentionByWs.set(e.workspaceId, (attentionByWs.get(e.workspaceId) ?? 0) + 1);
   }
-  const agentByWs = workspacesAgentStatus(
-    workspaces,
-    observations
-  );
+  const statuses = usePaneRuntimeStore((s) => s.statuses);
+  const agentByWs = workspacesAgentStatus(workspaces, observations, { statuses });
   const configuredHostIds = new Set(hostProfiles.map((profile) => profile.id));
   const orphanHostIds = Array.from(
     new Set(
@@ -419,7 +422,9 @@ export function WorkspaceSidebar({
           ⚙
         </button>
         {showSettings && (
-          <SettingsPanel onClose={() => setShowSettings(false)} />
+          <Suspense fallback={null}>
+            <SettingsPanel onClose={() => setShowSettings(false)} />
+          </Suspense>
         )}
         {ctxMenu && (() => {
           const w = workspaces.find((x) => x.id === ctxMenu.wsId);
@@ -710,7 +715,11 @@ export function WorkspaceSidebar({
         </button>
       </div>
 
-      {showSettings && <SettingsPanel onClose={() => setShowSettings(false)} />}
+      {showSettings && (
+        <Suspense fallback={null}>
+          <SettingsPanel onClose={() => setShowSettings(false)} />
+        </Suspense>
+      )}
       {ctxMenu && (() => {
         const w = workspaces.find((x) => x.id === ctxMenu.wsId);
         if (!w) return null;

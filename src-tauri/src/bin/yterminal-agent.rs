@@ -2030,6 +2030,17 @@ async fn apply_verify_operation(
     lease_epoch: u64,
     operation: WorkspaceOperation,
 ) -> Result<WorkspaceDocument, String> {
+    // Pane titles/statuses are runtime observations: they must be visible in
+    // the returned document without advancing the revision.
+    let runtime = match &operation {
+        WorkspaceOperation::SetPaneRuntimeTitle { pane_id, title } => {
+            Some((pane_id.clone(), title.clone(), true))
+        }
+        WorkspaceOperation::SetPaneRuntimeStatus { pane_id, status } => {
+            Some((pane_id.clone(), status.clone(), false))
+        }
+        _ => None,
+    };
     match conn
         .request(RequestBody::ApplyWorkspaceOp {
             workspace_id: workspace_id.to_string(),
@@ -2039,17 +2050,59 @@ async fn apply_verify_operation(
         })
         .await?
     {
-        ResponseBody::Workspace { workspace } if workspace.revision > base_revision => {
-            Ok(workspace)
-        }
-        ResponseBody::Workspace { workspace } => Err(format!(
-            "workspace revision did not advance: {base_revision} -> {}",
-            workspace.revision
-        )),
+        ResponseBody::Workspace { workspace } => match runtime {
+            Some((pane_id, expected, is_title)) => {
+                if workspace.revision != base_revision {
+                    return Err(format!(
+                        "runtime operation advanced the revision: {base_revision} -> {}",
+                        workspace.revision
+                    ));
+                }
+                let observed = runtime_field(&workspace, &pane_id, is_title);
+                if observed != expected {
+                    return Err(format!(
+                        "runtime field for {pane_id} is {observed:?}, expected {expected:?}"
+                    ));
+                }
+                Ok(workspace)
+            }
+            None if workspace.revision > base_revision => Ok(workspace),
+            None => Err(format!(
+                "workspace revision did not advance: {base_revision} -> {}",
+                workspace.revision
+            )),
+        },
         other => Err(format!(
             "unexpected workspace operation response: {other:?}"
         )),
     }
+}
+
+#[cfg(unix)]
+fn runtime_field(workspace: &WorkspaceDocument, pane_id: &str, title: bool) -> Option<String> {
+    fn find(tree: &PaneTree, pane_id: &str, title: bool) -> Option<Option<String>> {
+        match tree {
+            PaneTree::Leaf {
+                id,
+                runtime_title,
+                runtime_status,
+                ..
+            } if id == pane_id => Some(if title {
+                runtime_title.clone()
+            } else {
+                runtime_status.clone()
+            }),
+            PaneTree::Leaf { .. } => None,
+            PaneTree::Split { children, .. } => children
+                .iter()
+                .find_map(|child| find(child, pane_id, title)),
+        }
+    }
+    workspace
+        .tabs
+        .iter()
+        .find_map(|tab| find(&tab.root, pane_id, title))
+        .flatten()
 }
 
 #[cfg(unix)]

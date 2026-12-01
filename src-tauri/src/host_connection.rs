@@ -3,15 +3,19 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeBody, InvokeResponseBody};
 use tokio::process::Child;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use uuid::Uuid;
 use yterminal::agent::paths;
 use yterminal::agent_client::{AgentClient, AgentClientEvent, EVENT_CAPACITY};
 use yterminal::remote_protocol::{AgentHello, EventBody, RemoteError, RequestBody, ResponseBody};
+use yterminal::ui_frames;
 
 use crate::remote_agent_install::{install_if_missing, InstallOptions};
+
+/// Upper bound for one batched binary message to the WebView.
+const MAX_BINARY_BATCH: usize = 1024 * 1024;
 
 struct HostConnection {
     client: AgentClient,
@@ -48,10 +52,14 @@ pub enum HostEvent {
     InstallProgress { message: String },
 }
 
+fn json_event(event: &HostEvent) -> InvokeResponseBody {
+    InvokeResponseBody::Json(serde_json::to_string(event).unwrap_or_else(|_| "null".into()))
+}
+
 #[tauri::command]
 pub async fn host_connect(
     options: HostConnectOptions,
-    on_event: Channel<HostEvent>,
+    on_event: Channel<InvokeResponseBody>,
     state: tauri::State<'_, HostConnectionState>,
 ) -> Result<HostConnectionInfo, String> {
     let (event_tx, mut event_rx) = mpsc::channel(EVENT_CAPACITY);
@@ -68,9 +76,9 @@ pub async fn host_connect(
                 .ok_or_else(|| "sshTarget is required".to_string())?;
             if let Some(install) = options.install_agent.as_ref() {
                 install_if_missing(target, install, |message| {
-                    let _ = on_event.send(HostEvent::InstallProgress {
+                    let _ = on_event.send(json_event(&HostEvent::InstallProgress {
                         message: message.into(),
-                    });
+                    }));
                 })
                 .await
                 .map_err(|error| format!("Agent setup failed: {error}"))?;
@@ -92,18 +100,7 @@ pub async fn host_connect(
     );
     let cleanup_connection_id = connection_id.clone();
     tokio::spawn(async move {
-        let mut channel_closed = false;
-        while let Some(event) = event_rx.recv().await {
-            let event = match event {
-                AgentClientEvent::Message(body) => HostEvent::Agent(body),
-                AgentClientEvent::Diagnostic(message) => HostEvent::Diagnostic { message },
-                AgentClientEvent::Disconnected(message) => HostEvent::Disconnected { message },
-            };
-            if on_event.send(event).is_err() {
-                channel_closed = true;
-                break;
-            }
-        }
+        let channel_closed = forward_events(&mut event_rx, &on_event).await;
         if channel_closed {
             if let Some(connection) = connections.write().await.remove(&cleanup_connection_id) {
                 close_connection(connection).await;
@@ -116,20 +113,78 @@ pub async fn host_connect(
     })
 }
 
+/// Forward agent events to the WebView in order. Consecutive output and
+/// checkpoint events already queued are packed into one binary message, so a
+/// burst costs one IPC delivery instead of one per 4 KiB chunk. Returns true
+/// when the WebView side of the channel is gone.
+async fn forward_events(
+    events: &mut mpsc::Receiver<AgentClientEvent>,
+    channel: &Channel<InvokeResponseBody>,
+) -> bool {
+    while let Some(first) = events.recv().await {
+        let mut batch = Vec::new();
+        let mut next = Some(first);
+        while let Some(event) = next.take() {
+            let encoded = matches!(
+                &event,
+                AgentClientEvent::Message(body) if ui_frames::encode_event(body, &mut batch)
+            );
+            if !encoded {
+                if !batch.is_empty()
+                    && channel
+                        .send(InvokeResponseBody::Raw(std::mem::take(&mut batch)))
+                        .is_err()
+                {
+                    return true;
+                }
+                let event = match event {
+                    AgentClientEvent::Message(body) => HostEvent::Agent(body),
+                    AgentClientEvent::Diagnostic(message) => HostEvent::Diagnostic { message },
+                    AgentClientEvent::Disconnected(message) => HostEvent::Disconnected { message },
+                };
+                if channel.send(json_event(&event)).is_err() {
+                    return true;
+                }
+            }
+            if batch.len() >= MAX_BINARY_BATCH
+                && channel
+                    .send(InvokeResponseBody::Raw(std::mem::take(&mut batch)))
+                    .is_err()
+            {
+                return true;
+            }
+            next = events.try_recv().ok();
+        }
+        if !batch.is_empty() && channel.send(InvokeResponseBody::Raw(batch)).is_err() {
+            return true;
+        }
+    }
+    false
+}
+
+async fn connection_client(
+    state: &HostConnectionState,
+    connection_id: &str,
+) -> Result<AgentClient, RemoteError> {
+    state
+        .connections
+        .read()
+        .await
+        .get(connection_id)
+        .map(|connection| connection.client.clone())
+        .ok_or_else(|| RemoteError::new("connection_not_found", connection_id))
+}
+
 #[tauri::command]
 pub async fn host_request(
     connection_id: String,
     request: RequestBody,
     state: tauri::State<'_, HostConnectionState>,
 ) -> Result<ResponseBody, RemoteError> {
-    let client = state
-        .connections
-        .read()
+    connection_client(&state, &connection_id)
+        .await?
+        .request(request)
         .await
-        .get(&connection_id)
-        .map(|connection| connection.client.clone())
-        .ok_or_else(|| RemoteError::new("connection_not_found", &connection_id))?;
-    client.request(request).await
 }
 
 #[tauri::command]
@@ -138,14 +193,41 @@ pub async fn host_notify(
     request: RequestBody,
     state: tauri::State<'_, HostConnectionState>,
 ) -> Result<(), RemoteError> {
-    let client = state
-        .connections
-        .read()
+    connection_client(&state, &connection_id)
+        .await?
+        .notify(request)
         .await
-        .get(&connection_id)
-        .map(|connection| connection.client.clone())
-        .ok_or_else(|| RemoteError::new("connection_not_found", &connection_id))?;
-    client.notify(request).await
+}
+
+/// Raw-body counterpart of `host_request`/`host_notify` for PTY input and
+/// checkpoint chunks (see `ui_frames`). The connection id and whether to wait
+/// for the agent's response travel as headers.
+#[tauri::command]
+pub async fn host_send_bytes(
+    request: tauri::ipc::Request<'_>,
+    state: tauri::State<'_, HostConnectionState>,
+) -> Result<Option<ResponseBody>, RemoteError> {
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    let connection_id = header("x-yterminal-connection")
+        .ok_or_else(|| RemoteError::new("invalid_request", "missing connection header"))?;
+    let wait = header("x-yterminal-mode").as_deref() == Some("request");
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err(RemoteError::new("invalid_request", "expected a binary body"));
+    };
+    let body = ui_frames::decode_request(bytes)
+        .map_err(|message| RemoteError::new("invalid_request", message))?;
+    let client = connection_client(&state, &connection_id).await?;
+    if wait {
+        client.request(body).await.map(Some)
+    } else {
+        client.notify(body).await.map(|()| None)
+    }
 }
 
 #[tauri::command]
@@ -167,27 +249,48 @@ async fn close_connection(connection: HostConnection) {
 }
 
 async fn ensure_local_agent() -> Result<(), String> {
-    let socket = paths::socket_path();
-    if tokio::net::UnixStream::connect(&socket).await.is_ok() {
+    if paths::connect_default().await.is_ok() {
         return Ok(());
     }
     let (program, args) = locate_agent_command()?;
-    std::process::Command::new(&program)
+    let mut command = std::process::Command::new(&program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    {
+        use std::os::unix::process::CommandExt;
+        // A new session detaches the daemon from the GUI's terminal and
+        // process group: Ctrl+C in `tauri dev` or closing the terminal that
+        // launched an AppImage must not kill every shell the daemon owns.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = command
         .spawn()
         .map_err(|e| format!("start local yterminal-agent {}: {e}", program.display()))?;
+    // Reap the daemon if it ever exits while this GUI is running.
+    let _ = std::thread::Builder::new()
+        .name("yterminal-agent-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        if tokio::net::UnixStream::connect(&socket).await.is_ok() {
+        if paths::connect_default().await.is_ok() {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
                 "local yterminal-agent did not create {}",
-                socket.display()
+                paths::socket_path().display()
             ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

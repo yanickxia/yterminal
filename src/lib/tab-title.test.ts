@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { sanitizeTabTitle, defaultTabIcon, MAX_TAB_TITLE_LEN } from "./tab-title";
+import { sanitizeTabTitle, defaultTabIcon, MAX_TAB_TITLE_LEN, tabDisplayName } from "./tab-title";
 
 describe("sanitizeTabTitle", () => {
   it("keeps a plain title", () => {
@@ -51,5 +51,20 @@ describe("defaultTabIcon", () => {
     expect(
       defaultTabIcon({ file: { path: "/a.ts", language: "ts", markdown: false } })
     ).toBe("📄");
+  });
+});
+
+describe("tabDisplayName", () => {
+  const tab = { name: "shell", customName: undefined as string | undefined, file: undefined };
+
+  it("prefers a custom name, then the sanitized runtime title, then the stored name", () => {
+    expect(tabDisplayName({ ...tab, customName: "mine" }, "/a/b", true)).toBe("mine");
+    expect(tabDisplayName(tab, "/Users/me/code/yterminal", true)).toBe("yterminal");
+    expect(tabDisplayName(tab, "\u0007", true)).toBe("shell");
+    expect(tabDisplayName(tab, undefined, true)).toBe("shell");
+  });
+
+  it("ignores runtime titles when auto titles are off", () => {
+    expect(tabDisplayName(tab, "vim notes.md", false)).toBe("shell");
   });
 });

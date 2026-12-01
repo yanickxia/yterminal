@@ -54,3 +54,21 @@ export function sanitizeTabTitle(raw: string): string {
   }
   return name;
 }
+
+/**
+ * The label a tab shows: an explicit rename wins; otherwise, with auto titles
+ * enabled, the owner daemon's live title for the tab's active pane; else the
+ * stored fallback name.
+ */
+export function tabDisplayName(
+  tab: Pick<Tab, "name" | "customName" | "file">,
+  runtimeTitle: string | undefined,
+  autoTabTitle: boolean
+): string {
+  if (tab.customName?.trim()) return tab.customName;
+  if (!tab.file && autoTabTitle && runtimeTitle) {
+    const title = sanitizeTabTitle(runtimeTitle);
+    if (title) return title;
+  }
+  return tab.name;
+}

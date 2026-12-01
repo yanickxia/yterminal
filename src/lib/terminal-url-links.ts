@@ -185,6 +185,14 @@ function mapOffset(
 // text); we convert those to terminal columns per row via `harvestColumnMap`,
 // because a wide (CJK) char is 1 string char but 2 columns. A multi-row URL
 // maps its start through the first row's map and its end through the last row's.
+/**
+ * Rows scanned on each side of the hovered row. Every row that fills the width
+ * counts as a continuation, so a scrollback of full-width output (a minified
+ * file, a progress log) would otherwise make each mousemove walk all of it.
+ * 32 rows at 80 columns is still ~2.5k characters of URL in each direction.
+ */
+export const MAX_LINK_GROUP_ROWS = 32;
+
 export function computeTerminalUrlLinks(
   term: Terminal,
   lineNumber: number
@@ -198,7 +206,7 @@ export function computeTerminalUrlLinks(
   // Walk up to the physical group start: while THIS row is a continuation of
   // the row above it (soft-wrapped, or the row above fills the width).
   let first = queried;
-  while (first > 0) {
+  while (first > 0 && queried - first < MAX_LINK_GROUP_ROWS) {
     const prev = buf.getLine(first - 1);
     const cur = buf.getLine(first);
     if (!prev || !cur) break;
@@ -221,7 +229,8 @@ export function computeTerminalUrlLinks(
   // xterm 5.5's getLine() does not check bounds: its circular storage wraps
   // back to row 0. A full TUI screen (including explicitly painted spaces)
   // can then continue forever inside the synchronous mousemove handler.
-  for (; r < length; r++) {
+  const last = Math.min(length - 1, queried + MAX_LINK_GROUP_ROWS);
+  for (; r <= last; r++) {
     const cur = buf.getLine(r);
     if (!cur) break;
     const prevText = rows[rows.length - 1].text;
