@@ -11,7 +11,25 @@ import { collectLeafIds } from "../lib/pane-tree";
 import { useViewerStore } from "../stores/viewer-store";
 import { EmojiPicker } from "./EmojiPicker";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
-import { defaultTabIcon } from "../lib/tab-title";
+import { defaultTabIcon, tabDisplayName } from "../lib/tab-title";
+import { usePaneRuntimeStore } from "../stores/pane-runtime-store";
+import { useSettingsStore } from "../stores/settings-store";
+
+function currentTabName(tab: Tab): string {
+  return tabDisplayName(
+    tab,
+    usePaneRuntimeStore.getState().titles[tab.activePaneId],
+    useSettingsStore.getState().autoTabTitle
+  );
+}
+
+// Its own component so a live title (an agent spinner rewrites it several
+// times a second) re-renders one label instead of the whole tab strip.
+function TabLabel({ tab }: { tab: Tab }) {
+  const title = usePaneRuntimeStore((s) => s.titles[tab.activePaneId]);
+  const autoTabTitle = useSettingsStore((s) => s.autoTabTitle);
+  return <span className="tab-name">{tabDisplayName(tab, title, autoTabTitle)}</span>;
+}
 
 export function TabBar({ workspace }: { workspace: Workspace }) {
   const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
@@ -149,7 +167,7 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
       },
       {
         label: "Rename",
-        onClick: () => beginEdit(tab.id, tab.name),
+        onClick: () => beginEdit(tab.id, currentTabName(tab)),
       },
       ...(isRemoteWorkspace && !tab.file
         ? [
@@ -277,8 +295,8 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
             setDragId(null);
             setOver(null);
           }}
-          onClick={() => onTabClick(t.id, t.name)}
-          onDoubleClick={() => beginEdit(t.id, t.name)}
+          onClick={() => onTabClick(t.id, currentTabName(t))}
+          onDoubleClick={() => beginEdit(t.id, currentTabName(t))}
           onContextMenu={(e) => {
             e.preventDefault();
             setCtxMenu({ tabId: t.id, x: e.clientX, y: e.clientY });
@@ -327,7 +345,7 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
                   {defaultTabIcon(t)}
                 </button>
               )}
-              <span className="tab-name">{t.name}</span>
+              <TabLabel tab={t} />
               {isRemoteWorkspace && !t.file && (
                 <button
                   className="icon-btn tab-unload"

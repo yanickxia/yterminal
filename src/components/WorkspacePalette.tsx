@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useWorkspaceStore } from "../stores/workspace-store";
+import { usePaneRuntimeStore } from "../stores/pane-runtime-store";
+import { useSettingsStore } from "../stores/settings-store";
+import { tabDisplayName } from "../lib/tab-title";
 import { workspaceNavigationCopy } from "../lib/workspace-navigation-copy";
 
 /**
@@ -18,6 +21,9 @@ export function WorkspacePalette({
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
   const setActiveWorkspace = useWorkspaceStore((s) => s.setActiveWorkspace);
   const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
+  const autoTabTitle = useSettingsStore((s) => s.autoTabTitle);
+  // Read once: live titles would reorder the results under the cursor.
+  const [titles] = useState(() => usePaneRuntimeStore.getState().titles);
 
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
@@ -42,14 +48,14 @@ export function WorkspacePalette({
           workspaceId: w.id,
           tabId: t.id,
           workspaceName: w.name,
-          tabName: t.name,
+          tabName: tabDisplayName(t, titles[t.activePaneId], autoTabTitle),
           workspaceIcon: w.icon,
           isActive: w.id === activeWorkspaceId && w.activeTabId === t.id,
         });
       }
     }
     return out;
-  }, [workspaces, activeWorkspaceId]);
+  }, [workspaces, activeWorkspaceId, titles, autoTabTitle]);
 
   // filter + score against the query. Empty query keeps original order, with
   // the currently-active row floated to top for one-tap-back behavior.

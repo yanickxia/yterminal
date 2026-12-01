@@ -1,7 +1,8 @@
 name: ci
 
-# Fast checks on every push and PR: type-check + frontend build.
-# (The full GUI bundle is only built on tagged releases — see release.yml.)
+# Fast checks on every push and PR: frontend tests + build, the GUI crate's
+# clippy/tests, and the agent CLI. (Bundles are only built on tagged releases —
+# see release.yml.)
 
 on:
   push:
@@ -25,11 +26,55 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Type-check
-        run: npx tsc --noEmit
+      - name: Test
+        run: npm test
 
+      # `npm run build` runs `tsc` before bundling, so this is also the type-check.
       - name: Build frontend
         run: npm run build
+
+  gui:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      # tauri::generate_context! embeds ../dist at compile time.
+      - name: Build frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
   agent:
     strategy:
@@ -43,14 +88,19 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache cargo
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./agent-cli -> target"
 
+      - name: Clippy
+        run: cargo clippy --manifest-path agent-cli/Cargo.toml --all-targets --all-features -- -D warnings
+
       - name: Build agent CLI
         run: cargo build --manifest-path agent-cli/Cargo.toml --bin yterminal-agent
 
       - name: Test agent CLI crate
-        run: cargo test --manifest-path agent-cli/Cargo.toml
+        run: cargo test --manifest-path agent-cli/Cargo.toml --all-features

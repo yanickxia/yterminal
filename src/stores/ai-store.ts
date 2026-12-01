@@ -19,7 +19,7 @@ import {
   type AiTool,
 } from "../lib/ai";
 import { activeAiProvider, type AiProvider } from "../stores/settings-store";
-import { runCommandInPane } from "../lib/terminal-manager";
+import { runCommandInPane } from "../lib/terminal-commands";
 
 export interface ChatTurn {
   id: string;
@@ -62,7 +62,7 @@ interface AiState {
   setAgentMode: (on: boolean) => void;
   setAutoApprove: (on: boolean) => void;
   clear: () => void;
-  /** cancel the in-flight streaming reply (chat mode) */
+  /** cancel the in-flight reply or agent run */
   stop: () => void;
   /** approve or deny the pending agent command */
   resolveApproval: (approved: boolean) => void;
@@ -144,14 +144,69 @@ const RUN_COMMAND_TOOL: AiTool = {
 /** Max agent tool-loop iterations, so a misbehaving model can't loop forever. */
 const MAX_AGENT_STEPS = 12;
 
+/**
+ * Prior transcript sent with each request. The whole conversation used to be
+ * replayed every time, so a long session grew every request without bound;
+ * the oldest turns now drop first.
+ */
+const HISTORY_BUDGET_CHARS = 48_000;
+
+/** Command output kept per tool result, both on screen and on the wire. */
+const TOOL_OUTPUT_MAX_CHARS = 16_000;
+
 // The pending-approval resolver lives outside zustand state (it's a function,
 // not serializable). The agent loop awaits this promise; the UI's
 // resolveApproval flips it.
 let approvalResolver: ((approved: boolean) => void) | null = null;
 
-// The in-flight streaming id, so `stop()` can cancel it. Module-level rather
-// than state because only the store internals need it.
-let currentStreamId: string | null = null;
+// The in-flight request, so `stop()` can cancel it in either mode. Each run
+// checks it is still the active one before touching `sending`, so a stopped
+// run that settles late cannot end a newer one.
+interface ActiveRun {
+  cancel(): void;
+}
+let activeRun: ActiveRun | null = null;
+
+function finishRun(run: ActiveRun): void {
+  if (activeRun !== run) return;
+  activeRun = null;
+  useAiStore.setState({ sending: false });
+}
+
+function updateTurn(id: string, patch: (turn: ChatTurn) => ChatTurn): void {
+  useAiStore.setState((s) => ({
+    turns: s.turns.map((t) => (t.id === id ? patch(t) : t)),
+  }));
+}
+
+/** Newest-first within the budget; never starts with a model reply. */
+function recentHistory(turns: readonly ChatTurn[]): AiMessage[] {
+  const out: AiMessage[] = [];
+  let used = 0;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    used += turns[i].content.length;
+    if (used > HISTORY_BUDGET_CHARS && out.length > 0) break;
+    out.push({ role: turns[i].role, content: turns[i].content });
+  }
+  while (out.length > 1 && out[out.length - 1].role !== "user") out.pop();
+  return out.reverse();
+}
+
+function clipOutput(text: string): string {
+  if (text.length <= TOOL_OUTPUT_MAX_CHARS) return text;
+  return "…(truncated)…\n" + text.slice(-TOOL_OUTPUT_MAX_CHARS);
+}
+
+// Streaming deltas arrive per token; one transcript update per frame keeps a
+// fast model from re-rendering the sidebar hundreds of times a second.
+function nextFrame(callback: () => void): () => void {
+  if (typeof requestAnimationFrame === "function") {
+    const id = requestAnimationFrame(callback);
+    return () => cancelAnimationFrame(id);
+  }
+  const id = setTimeout(callback, 16);
+  return () => clearTimeout(id);
+}
 
 export const useAiStore = create<AiState>((set, get) => ({
   turns: [],
@@ -167,13 +222,21 @@ export const useAiStore = create<AiState>((set, get) => ({
     saveAutoApprove(on);
     set({ autoApprove: on });
   },
-  clear: () => set({ turns: [] }),
+  clear: () => {
+    get().stop();
+    set({ turns: [] });
+  },
 
   stop: () => {
-    if (currentStreamId) {
-      aiCancel(currentStreamId);
-      currentStreamId = null;
-    }
+    const run = activeRun;
+    if (!run) return;
+    activeRun = null;
+    run.cancel();
+    set((s) => ({
+      sending: false,
+      pendingApproval: null,
+      turns: s.turns.map((t) => (t.pending ? { ...t, pending: false } : t)),
+    }));
   },
 
   resolveApproval: (approved) => {
@@ -240,10 +303,8 @@ export const useAiStore = create<AiState>((set, get) => ({
           "\n```",
       });
     }
-    for (const t of priorTurns) {
-      // the just-appended user turn is included here (it's not pending)
-      wire.push({ role: t.role, content: t.content });
-    }
+    // the just-appended user turn is included here (it's not pending)
+    wire.push(...recentHistory(priorTurns));
 
     if (agentMode) {
       await runAgentLoop(provider, wire, assistantTurn.id, paneId);
@@ -252,45 +313,51 @@ export const useAiStore = create<AiState>((set, get) => ({
 
     // --- chat mode: stream the reply -----------------------------------------
     await new Promise<void>((resolve) => {
-      currentStreamId = aiChatStream(provider, wire, {
+      let settled = false;
+      let buffered = "";
+      let cancelFrame: (() => void) | null = null;
+      const flush = () => {
+        cancelFrame = null;
+        if (!buffered) return;
+        const delta = buffered;
+        buffered = "";
+        updateTurn(assistantTurn.id, (t) => ({
+          ...t,
+          content: t.content + delta,
+          pending: false,
+        }));
+      };
+      const settle = (patch?: (turn: ChatTurn) => ChatTurn) => {
+        if (settled) return;
+        settled = true;
+        cancelFrame?.();
+        flush();
+        updateTurn(assistantTurn.id, patch ?? ((t) => ({ ...t, pending: false })));
+        finishRun(run);
+        resolve();
+      };
+      let streamId: string | null = null;
+      const run: ActiveRun = {
+        cancel: () => {
+          if (streamId) aiCancel(streamId);
+          settle();
+        },
+      };
+      activeRun = run;
+      streamId = aiChatStream(provider, wire, {
         onDelta: (delta) => {
-          set((s) => ({
-            turns: s.turns.map((t) =>
-              t.id === assistantTurn.id
-                ? { ...t, content: t.content + delta, pending: false }
-                : t
-            ),
-          }));
+          if (settled) return;
+          buffered += delta;
+          cancelFrame ??= nextFrame(flush);
         },
-        onDone: () => {
-          currentStreamId = null;
-          set((s) => ({
-            sending: false,
-            turns: s.turns.map((t) =>
-              t.id === assistantTurn.id ? { ...t, pending: false } : t
-            ),
-          }));
-          resolve();
-        },
-        onError: (message) => {
-          currentStreamId = null;
-          set((s) => ({
-            sending: false,
-            turns: s.turns.map((t) =>
-              t.id === assistantTurn.id
-                ? {
-                    ...t,
-                    pending: false,
-                    error: true,
-                    content: t.content
-                      ? t.content
-                      : `Request failed: ${message}`,
-                  }
-                : t
-            ),
-          }));
-          resolve();
-        },
+        onDone: () => settle(),
+        onError: (message) =>
+          settle((t) => ({
+            ...t,
+            pending: false,
+            error: true,
+            content: t.content ? t.content : `Request failed: ${message}`,
+          })),
       });
     });
   },
@@ -315,10 +382,21 @@ async function runAgentLoop(
   // carry tool_calls, and tool results are tool-role messages keyed by id).
   const messages: unknown[] = [...wire];
   let assistantTurnId: string | null = firstTurnId;
+  let cancelled = false;
+  let requestId: string | null = null;
+  const run: ActiveRun = {
+    cancel: () => {
+      cancelled = true;
+      if (requestId) aiCancel(requestId);
+      const resolveApproval = approvalResolver;
+      approvalResolver = null;
+      resolveApproval?.(false);
+    },
+  };
+  activeRun = run;
 
   const failFirst = (msg: string) => {
     set((s) => ({
-      sending: false,
       turns: s.turns.map((t) =>
         t.id === firstTurnId
           ? { ...t, pending: false, error: true, content: msg }
@@ -328,10 +406,16 @@ async function runAgentLoop(
   };
 
   try {
-    for (let step = 0; step < MAX_AGENT_STEPS; step++) {
-      const assistant = await aiChatTools(provider, messages, [
-        RUN_COMMAND_TOOL,
-      ]);
+    for (let step = 0; step < MAX_AGENT_STEPS && !cancelled; step++) {
+      requestId = newId();
+      const assistant = await aiChatTools(
+        provider,
+        messages,
+        [RUN_COMMAND_TOOL],
+        requestId
+      );
+      requestId = null;
+      if (cancelled) break;
       messages.push(assistant);
 
       const content = assistant.content ?? "";
@@ -396,6 +480,7 @@ async function runAgentLoop(
         // Gate on user approval — unless auto-approve is on, in which case the
         // command runs directly (the user opted into unattended execution).
         const approved = get().autoApprove ? true : await requestApproval(command);
+        if (cancelled) break;
         if (!approved) {
           const denyTurn: ChatTurn = {
             id: newId(),
@@ -432,8 +517,10 @@ async function runAgentLoop(
         }
 
         const result = await runCommandInPane(paneId, command);
+        if (cancelled) break;
+        const output = clipOutput(result.output);
         const shown =
-          (result.output || "(no output)") +
+          (output || "(no output)") +
           (result.timedOut ? "\n[timed out]" : "");
         const turn: ChatTurn = {
           id: newId(),
@@ -447,7 +534,7 @@ async function runAgentLoop(
         const toolText =
           `exit_code: ${result.exitCode ?? "unknown"}` +
           (result.timedOut ? " (timed out)" : "") +
-          `\noutput:\n${result.output || "(no output)"}`;
+          `\noutput:\n${output || "(no output)"}`;
         messages.push({
           role: "tool",
           tool_call_id: call.id,
@@ -455,8 +542,8 @@ async function runAgentLoop(
         });
       }
     }
-    set(() => ({ sending: false }));
   } catch (e) {
+    if (cancelled) return;
     if (get().turns.some((t) => t.id === firstTurnId && t.pending)) {
       failFirst(`Request failed: ${String(e)}`);
     } else {
@@ -466,8 +553,10 @@ async function runAgentLoop(
         content: `Request failed: ${String(e)}`,
         error: true,
       };
-      set((s) => ({ sending: false, turns: [...s.turns, turn] }));
+      set((s) => ({ turns: [...s.turns, turn] }));
     }
+  } finally {
+    finishRun(run);
   }
 }
 

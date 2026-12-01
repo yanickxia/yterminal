@@ -70,22 +70,25 @@ async function migrateFromLocalStorage(): Promise<void> {
 }
 
 /**
- * Read a previously saved snapshot synchronously from the in-memory cache.
+ * Take a previously saved snapshot synchronously from the in-memory cache.
+ * One-shot: snapshots can be megabytes each, and once a pane's terminal exists
+ * the agent replay is authoritative, so the copy is released after reading.
  * Returns "" when the pane has no history (new pane, never persisted, or
  * `preloadScrollbacks` hasn't run yet).
  */
 export function loadScrollback(paneId: string): string {
-  return cache.get(paneId) ?? "";
+  const snapshot = cache.get(paneId) ?? "";
+  cache.delete(paneId);
+  return snapshot;
 }
 
 /**
- * Persist a serialized buffer for a pane. The write goes to the in-memory
- * cache immediately (so a subsequent reload-in-place sees the latest value)
- * and is mirrored to SQLite asynchronously — fire-and-forget is acceptable
- * because the next 15s autosave will write a fresh snapshot anyway.
+ * Persist a serialized buffer for a pane to SQLite (fire-and-forget; the next
+ * autosave writes a fresh snapshot anyway). Not kept in memory — see
+ * `loadScrollback`.
  */
 export function saveScrollback(paneId: string, data: string): void {
-  cache.set(paneId, data);
+  cache.delete(paneId);
   if (isWeb) return;
   invoke("scrollback_save", { paneId, data }).catch(() => {
     /* best effort */

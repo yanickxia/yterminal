@@ -40,8 +40,13 @@ pub fn process_cwd(pid: u32) -> Result<String, String> {
 }
 
 pub fn process_tree(pid: u32) -> Vec<RemoteProcessInfo> {
-    let all = process_snapshot();
-    let mut tree = terminal_processes(pid, &all);
+    process_tree_in(pid, &process_snapshot())
+}
+
+/// Same as `process_tree`, against a snapshot the caller already holds. The
+/// daemon's observation tick shares one enumeration across every pane.
+pub fn process_tree_in(pid: u32, all: &[RemoteProcessInfo]) -> Vec<RemoteProcessInfo> {
+    let mut tree = terminal_processes(pid, all);
     if !tree.iter().any(|process| is_tmux_client(&process.argv)) {
         return tree;
     }
@@ -58,7 +63,7 @@ pub fn process_tree(pid: u32) -> Vec<RemoteProcessInfo> {
         let Some(pane_pid) = tmux_pane_for_client(&client) else {
             continue;
         };
-        for child in terminal_processes(pane_pid, &all) {
+        for child in terminal_processes(pane_pid, all) {
             if seen.insert(child.pid) {
                 tree.push(child);
             }
@@ -67,10 +72,12 @@ pub fn process_tree(pid: u32) -> Vec<RemoteProcessInfo> {
     tree
 }
 
-fn process_snapshot() -> Vec<RemoteProcessInfo> {
+type ProcessSnapshotCache = std::sync::Mutex<Option<(std::time::Instant, Vec<RemoteProcessInfo>)>>;
+
+pub fn process_snapshot() -> Vec<RemoteProcessInfo> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<RemoteProcessInfo>)>>> = OnceLock::new();
+    static CACHE: OnceLock<ProcessSnapshotCache> = OnceLock::new();
     let mut cache = CACHE
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -86,7 +93,7 @@ fn process_snapshot() -> Vec<RemoteProcessInfo> {
 }
 
 fn tmux_pane_for_client(client: &RemoteProcessInfo) -> Option<u32> {
-    let mut command = std::process::Command::new(client.argv.first()?);
+    let mut command = std::process::Command::new(tmux_bin(client.argv.first()?));
     let mut args = client.argv.iter().skip(1);
     while let Some(arg) = args.next() {
         if matches!(arg.as_str(), "-L" | "-S") {
@@ -314,8 +321,16 @@ fn classify_agent_argv(argv: &[String]) -> Option<&'static str> {
 /// Resolve only evidence associated with this process. A recent transcript in
 /// the same project can belong to another pane or a previous run.
 pub fn resolve_agent_session(kind: &str, pid: u32) -> Option<String> {
-    let process = process_snapshot()
-        .into_iter()
+    resolve_agent_session_in(kind, pid, &process_snapshot())
+}
+
+pub fn resolve_agent_session_in(
+    kind: &str,
+    pid: u32,
+    all: &[RemoteProcessInfo],
+) -> Option<String> {
+    let process = all
+        .iter()
         .find(|process| process.pid == pid && classify_agent_argv(&process.argv) == Some(kind))?;
     let id = match kind {
         "claude" => claude_pid_session(pid)
@@ -544,52 +559,112 @@ pub fn git_status(dir: &str) -> Result<RemoteGitStatus, String> {
             })
         }
     };
-    let mut branch = run_git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if branch == "HEAD" {
-        branch = run_git(dir, &["rev-parse", "--short", "HEAD"])
-            .unwrap_or(branch)
-            .trim()
-            .to_string();
-    }
+    // `-z` keeps non-ASCII paths verbatim (no core.quotePath octal escapes)
+    // and v2 reports the branch, so one status call replaces three.
+    let status = run_git(&root, &["status", "--porcelain=v2", "-z", "--branch"])?;
+    let parsed = parse_porcelain_v2(&status);
     let mut deltas = HashMap::new();
-    for args in [
-        vec!["diff", "--numstat"],
-        vec!["diff", "--numstat", "--cached"],
-    ] {
-        if let Ok(output) = run_git(dir, &args) {
-            parse_numstat(&output, &mut deltas);
+    if parsed.has_head {
+        if let Ok(output) = run_git(&root, &["diff", "--numstat", "-z", "HEAD"]) {
+            parse_numstat_z(&output, &mut deltas);
+        }
+    } else {
+        for args in [
+            ["diff", "--numstat", "-z", "--cached"].as_slice(),
+            ["diff", "--numstat", "-z"].as_slice(),
+        ] {
+            if let Ok(output) = run_git(&root, args) {
+                parse_numstat_z(&output, &mut deltas);
+            }
         }
     }
-    let mut files = Vec::new();
-    if let Ok(output) = run_git(dir, &["status", "--porcelain"]) {
-        for line in output.lines().filter(|line| line.len() >= 3) {
-            if files.len() >= MAX_GIT_FILES {
-                break;
-            }
-            let status = line[..2].to_string();
-            let path = line[3..]
-                .rsplit(" -> ")
-                .next()
-                .unwrap_or(&line[3..])
-                .to_string();
+    let files = parsed
+        .files
+        .into_iter()
+        .take(MAX_GIT_FILES)
+        .map(|(status, path)| {
             let (insertions, deletions) = deltas.get(&path).copied().unwrap_or((0, 0));
-            files.push(RemoteGitFile {
+            RemoteGitFile {
                 path,
                 status,
                 insertions,
                 deletions,
-            });
-        }
-    }
+            }
+        })
+        .collect();
     Ok(RemoteGitStatus {
         is_repo: true,
-        branch,
+        branch: parsed.branch,
         root,
         files,
     })
+}
+
+struct PorcelainStatus {
+    branch: String,
+    has_head: bool,
+    /// (two-character XY status in porcelain v1 form, repository-relative path)
+    files: Vec<(String, String)>,
+}
+
+fn parse_porcelain_v2(output: &str) -> PorcelainStatus {
+    let mut branch = String::new();
+    let mut oid = String::new();
+    let mut files = Vec::new();
+    let mut records = output.split('\0');
+    while let Some(record) = records.next() {
+        if let Some(head) = record.strip_prefix("# branch.head ") {
+            branch = head.to_string();
+        } else if let Some(value) = record.strip_prefix("# branch.oid ") {
+            oid = value.to_string();
+        } else if let Some(rest) = record.strip_prefix("1 ") {
+            // 1 XY sub mH mI mW hH hI path
+            if let Some((xy, path)) = split_status_fields(rest, 6) {
+                files.push((porcelain_v1_xy(xy), path.to_string()));
+            }
+        } else if let Some(rest) = record.strip_prefix("2 ") {
+            // 2 XY sub mH mI mW hH hI Xscore path NUL origPath
+            if let Some((xy, path)) = split_status_fields(rest, 7) {
+                files.push((porcelain_v1_xy(xy), path.to_string()));
+            }
+            records.next();
+        } else if let Some(rest) = record.strip_prefix("u ") {
+            // u XY sub m1 m2 m3 mW h1 h2 h3 path
+            if let Some((xy, path)) = split_status_fields(rest, 8) {
+                files.push((porcelain_v1_xy(xy), path.to_string()));
+            }
+        } else if let Some(path) = record.strip_prefix("? ") {
+            files.push(("??".into(), path.to_string()));
+        }
+    }
+    let has_head = !oid.is_empty() && oid != "(initial)";
+    if branch == "(detached)" || branch.is_empty() {
+        branch = if has_head {
+            oid.chars().take(7).collect()
+        } else {
+            branch
+        };
+    }
+    PorcelainStatus {
+        branch,
+        has_head,
+        files,
+    }
+}
+
+/// Split `XY` plus `skip` more space-separated fields from a v2 record and
+/// return the remainder as the path (which may itself contain spaces).
+fn split_status_fields(rest: &str, skip: usize) -> Option<(&str, &str)> {
+    let mut parts = rest.splitn(skip + 2, ' ');
+    let xy = parts.next()?;
+    for _ in 0..skip {
+        parts.next()?;
+    }
+    Some((xy, parts.next()?))
+}
+
+fn porcelain_v1_xy(xy: &str) -> String {
+    xy.chars().map(|ch| if ch == '.' { ' ' } else { ch }).collect()
 }
 
 pub fn git_diff(dir: &str, path: &str) -> Result<String, String> {
@@ -604,6 +679,7 @@ pub fn git_diff(dir: &str, path: &str) -> Result<String, String> {
         return Ok(limit_text(tracked, MAX_GIT_DIFF_BYTES));
     }
     let output = std::process::Command::new(git_bin())
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(&root)
         .args(["diff", "--no-index", "--", "/dev/null", path])
@@ -692,6 +768,9 @@ pub fn read_text_file_chunk(
 
 fn run_git(dir: &str, args: &[&str]) -> Result<String, String> {
     let output = std::process::Command::new(git_bin())
+        // A background refresh must never take index.lock and make the user's
+        // own `git commit` fail.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -703,30 +782,61 @@ fn run_git(dir: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn git_bin() -> &'static str {
-    [
-        "/opt/homebrew/bin/git",
-        "/usr/local/bin/git",
-        "/usr/bin/git",
-    ]
-    .into_iter()
-    .find(|path| Path::new(path).exists())
-    .unwrap_or("git")
+/// Absolute git path, probed once. A GUI or LaunchAgent started with launchd's
+/// minimal PATH would otherwise miss Homebrew's git.
+pub fn git_bin() -> &'static str {
+    use std::sync::OnceLock;
+    static GIT: OnceLock<&'static str> = OnceLock::new();
+    GIT.get_or_init(|| {
+        [
+            "/opt/homebrew/bin/git",
+            "/usr/local/bin/git",
+            "/usr/bin/git",
+        ]
+        .into_iter()
+        .find(|path| Path::new(path).exists())
+        .unwrap_or("git")
+    })
 }
 
-fn parse_numstat(output: &str, deltas: &mut HashMap<String, (u32, u32)>) {
-    for line in output.lines() {
-        let mut fields = line.splitn(3, '\t');
+/// tmux clients usually report a bare `tmux` argv[0]; resolve it like git so a
+/// daemon running under launchd's minimal PATH can still query Homebrew tmux.
+fn tmux_bin(argv0: &str) -> String {
+    if argv0.contains('/') {
+        return argv0.to_string();
+    }
+    let name = argv0.split(':').next().unwrap_or(argv0);
+    ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        .into_iter()
+        .map(|dir| Path::new(dir).join(name))
+        .find(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// Parse `git diff --numstat -z`: `added\tdeleted\tpath\0` for ordinary
+/// entries and `added\tdeleted\t\0old\0new\0` for renames.
+fn parse_numstat_z(output: &str, deltas: &mut HashMap<String, (u32, u32)>) {
+    let mut records = output.split('\0');
+    while let Some(record) = records.next() {
+        if record.is_empty() {
+            continue;
+        }
+        let mut fields = record.splitn(3, '\t');
         let insertions = fields.next().unwrap_or("-").parse().unwrap_or(0);
         let deletions = fields.next().unwrap_or("-").parse().unwrap_or(0);
-        let Some(path) = fields.next() else { continue };
-        let path = path
-            .rsplit(" => ")
-            .next()
-            .unwrap_or(path)
-            .trim_end_matches('}')
-            .to_string();
-        let entry = deltas.entry(path).or_insert((0, 0));
+        let path = match fields.next() {
+            Some("") => {
+                records.next();
+                match records.next() {
+                    Some(new_path) => new_path,
+                    None => break,
+                }
+            }
+            Some(path) => path,
+            None => continue,
+        };
+        let entry = deltas.entry(path.to_string()).or_insert((0, 0));
         entry.0 += insertions;
         entry.1 += deletions;
     }
@@ -881,6 +991,62 @@ mod tests {
         .unwrap();
         std::fs::write(nested.join("file.txt"), "after\n").unwrap();
         TestRepo(root)
+    }
+
+    #[test]
+    fn status_keeps_unicode_paths_and_rename_deltas() {
+        let repo = repo_with_nested_change();
+        let root = repo.0.to_str().unwrap();
+        std::fs::write(repo.0.join("中文 名.txt"), "一\n").unwrap();
+        std::fs::write(repo.0.join("nested").join("moved.txt"), "a\nb\n").unwrap();
+        run_git(root, &["add", "--", "中文 名.txt", "nested/moved.txt"]).unwrap();
+        run_git(
+            root,
+            &[
+                "-c",
+                "user.name=yterminal test",
+                "-c",
+                "user.email=test@yterminal.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "more",
+            ],
+        )
+        .unwrap();
+        std::fs::write(repo.0.join("中文 名.txt"), "一\n二\n").unwrap();
+        run_git(root, &["mv", "nested/moved.txt", "nested/renamed.txt"]).unwrap();
+        std::fs::write(repo.0.join("未跟踪.md"), "x\n").unwrap();
+
+        let status = git_status(repo.0.join("nested").to_str().unwrap()).unwrap();
+        assert!(status.is_repo);
+        assert!(!status.branch.is_empty());
+        let file = |path: &str| status.files.iter().find(|file| file.path == path).cloned();
+        let unicode = file("中文 名.txt").expect("unicode path listed verbatim");
+        assert_eq!((unicode.insertions, unicode.deletions), (1, 0));
+        assert_eq!(unicode.status, " M");
+        let renamed = file("nested/renamed.txt").expect("rename keyed by new path");
+        assert!(renamed.status.starts_with('R'), "{renamed:?}");
+        assert_eq!(file("未跟踪.md").map(|file| file.status), Some("??".into()));
+        assert_eq!(
+            file("nested/file.txt").map(|file| (file.insertions, file.deletions)),
+            Some((1, 1))
+        );
+    }
+
+    #[test]
+    fn porcelain_v2_parses_detached_and_unborn_heads() {
+        let detached = parse_porcelain_v2(
+            "# branch.oid 0123456789abcdef\0# branch.head (detached)\0? a b.txt\0",
+        );
+        assert_eq!(detached.branch, "0123456");
+        assert!(detached.has_head);
+        assert_eq!(detached.files, vec![("??".to_string(), "a b.txt".to_string())]);
+        let unborn = parse_porcelain_v2("# branch.oid (initial)\0# branch.head main\0");
+        assert_eq!(unborn.branch, "main");
+        assert!(!unborn.has_head);
     }
 
     #[test]

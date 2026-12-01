@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { isWeb } from "./platform";
 import { connectWebHost } from "./web-host-connection";
+import { deliverBinaryEvents } from "./ui-frames";
 import type { UpdaterNetworkOptions } from "./updater-native";
 import type {
   WorkspaceDocument,
@@ -208,12 +209,22 @@ export type HostResponse =
       data: { workspace_id: string; lease_epoch: number };
     };
 
+export interface PaneRuntimeUpdate {
+  pane_id: string;
+  title: string | null;
+  status: "working" | "idle" | "permission" | "unknown" | "background" | null;
+}
+
 export type AgentEvent =
   | {
       event: "workspace_changed";
       data: { workspace: WorkspaceDocument };
     }
   | { event: "workspace_removed"; data: { workspace_id: string } }
+  | {
+      event: "pane_runtime_changed";
+      data: { workspace_id: string; panes: PaneRuntimeUpdate[] };
+    }
   | {
       event: "replay_begin";
       data: {
@@ -293,6 +304,11 @@ export interface HostConnection {
   info: HostConnectionInfo;
   request(request: HostRequest): Promise<HostResponse>;
   notify(request: HostRequest): Promise<void>;
+  /**
+   * Send a binary `ui-frames` request (PTY input or a checkpoint chunk).
+   * `wait` resolves with the agent's response; otherwise with null once sent.
+   */
+  sendBytes(frame: Uint8Array, wait: boolean): Promise<HostResponse | null>;
   disconnect(): Promise<void>;
 }
 
@@ -300,9 +316,10 @@ async function connectDesktopHost(
   options: HostConnectOptions,
   onEvent: (event: HostEvent) => void
 ): Promise<HostConnection> {
-  const channel = new Channel<HostChannelEvent>();
+  const channel = new Channel<HostChannelEvent | ArrayBuffer>();
   channel.onmessage = (event) => {
-    if (event.type === "install_progress") options.onInstallProgress?.(event.payload.message);
+    if (event instanceof ArrayBuffer) deliverBinaryEvents(event, onEvent);
+    else if (event.type === "install_progress") options.onInstallProgress?.(event.payload.message);
     else onEvent(event);
   };
   const info = await invoke<HostConnectionInfo>("host_connect", {
@@ -319,6 +336,13 @@ async function connectDesktopHost(
     info,
     request: (request) => invoke<HostResponse>("host_request", { connectionId, request }),
     notify: (request) => invoke<void>("host_notify", { connectionId, request }),
+    sendBytes: (frame, wait) =>
+      invoke<HostResponse | null>("host_send_bytes", frame, {
+        headers: {
+          "x-yterminal-connection": connectionId,
+          "x-yterminal-mode": wait ? "request" : "notify",
+        },
+      }),
     disconnect: async () => {
       channel.onmessage = () => {};
       await invoke("host_disconnect", { connectionId });
@@ -391,7 +415,29 @@ export class HostTransport {
   }
 
   async notify(request: HostRequest): Promise<void> {
-    const next = this.notifyQueue.then(() => this.connection.notify(request));
+    return this.enqueueNotify(() => this.connection.notify(request));
+  }
+
+  /** Fire-and-forget binary request, ordered with JSON notifications. */
+  async notifyBytes(frame: Uint8Array): Promise<void> {
+    return this.enqueueNotify(async () => {
+      await this.connection.sendBytes(frame, false);
+    });
+  }
+
+  /** Binary request whose agent response (or error) is awaited. */
+  async requestBytes(frame: Uint8Array): Promise<HostResponse> {
+    try {
+      const response = await this.connection.sendBytes(frame, true);
+      if (!response) throw new Error("missing response to a binary request");
+      return response;
+    } catch (error) {
+      throw normalizeHostError(error);
+    }
+  }
+
+  private enqueueNotify(send: () => Promise<void>): Promise<void> {
+    const next = this.notifyQueue.then(send);
     this.notifyQueue = next.catch(() => {
       /* keep a failed send from poisoning later reconnect-era notifications */
     });
@@ -498,7 +544,8 @@ export class HostTransport {
     const body = event.payload;
     if (
       body.event === "workspace_changed" ||
-      body.event === "workspace_removed"
+      body.event === "workspace_removed" ||
+      body.event === "pane_runtime_changed"
     ) {
       for (const listener of this.workspaceListeners) listener(body);
       return;

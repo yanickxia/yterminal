@@ -32,6 +32,8 @@ export interface PaneAgent {
   env?: Record<string, string>;
 }
 
+export type PaneRuntimeStatus = "working" | "idle" | "permission" | "unknown" | "background";
+
 /** A leaf node: one terminal/shell. Its id is the terminal session key. */
 export interface PaneLeaf {
   type: "leaf";
@@ -49,7 +51,7 @@ export interface PaneLeaf {
   /** This client's display name for an agent running in this pane. */
   agentName?: string;
   /** Last daemon-observed agent title status; hooks are not a status source. */
-  runtimeStatus?: "working" | "idle" | "permission" | "unknown" | "background";
+  runtimeStatus?: PaneRuntimeStatus;
   /** Last OSC 0/2 title observed by the owner daemon for this specific pane. */
   runtimeTitle?: string;
 }
@@ -118,9 +120,4 @@ export interface Workspace {
   activeTabId: string | null;
   /** pinned workspaces are rendered before unpinned ones and survive bulk-close */
   pinned?: boolean;
-}
-
-export interface PersistedState {
-  workspaces: Workspace[];
-  activeWorkspaceId: string | null;
 }

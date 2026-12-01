@@ -74,6 +74,14 @@ describe("PTY agent roll-up", () => {
       [undefined, "Auth service"],
     ]);
   });
+  it("prefers the live runtime overlay over a cached leaf status and names tabs from live titles", () => {
+    const w = workspace([leaf("a", "idle")]);
+    delete w.tabs[0].customName;
+    const runtime = { statuses: { a: "permission" as const }, titles: { a: "✳ Fix login" }, autoTabTitle: true };
+    expect(workspaceAgentSummary(w, new Map(), runtime).entries[0]).toMatchObject({ state: "attention", tabName: "✳ Fix login" });
+    expect(classify(leaf("b"), new Map(), { statuses: { b: "background" } }).state).toBe("unknown");
+    expect(workspaceAgentSummary(w, new Map(), { ...runtime, autoTabTitle: false }).entries[0].tabName).toBe("Terminal");
+  });
   it("rolls up urgency without dropping idle or unknown agents", () => {
     const observations = new Map([["a", observation("waiting")], ["b", observation("attention")]]);
     expect(workspacesAgentStatus([workspace([leaf("a"), leaf("b")])], observations).get("w")).toEqual({ total: 2, state: "attention" });

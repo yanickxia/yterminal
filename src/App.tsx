@@ -1,25 +1,21 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useWorkspaceStore, ensureSeedWorkspace } from "./stores/workspace-store";
 import { useSettingsStore } from "./stores/settings-store";
+import { usePaneRuntimeStore } from "./stores/pane-runtime-store";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { TabBar } from "./components/TabBar";
-import { PaneRenderer, refitTree } from "./components/PaneRenderer";
+import { PaneRenderer } from "./components/PaneRenderer";
 import { SearchBox } from "./components/SearchBox";
-import { WorkspacePalette } from "./components/WorkspacePalette";
-import { AgentOverview } from "./components/AgentOverview";
-import { disposeSession, applyAppearance, initShell, addTabInheritingCwd, setOnCommandSettled, pruneSessionsToWorkspaceProjection } from "./lib/terminal-manager";
+import { disposeSession, initShell, addTabInheritingCwd, setOnCommandSettled, pruneSessionsToWorkspaceProjection } from "./lib/terminal-manager";
+import { applyAppearance, startAppearanceSync } from "./lib/terminal-appearance";
 import { collectLeafIds } from "./lib/pane-tree";
 import { pruneScrollback, preloadScrollbacks } from "./lib/scrollback";
-import { loadConfigFromDisk } from "./lib/config";
+import { loadConfigFromDisk, startConfigAutoSave } from "./lib/config";
 import { registerSystemFonts } from "./lib/themes";
 import { detectSystemFonts } from "./lib/system-fonts";
 import { scheduleAutoCheck } from "./lib/updater-auto-check";
 import { useUpdaterStore } from "./stores/updater-store";
-import { UpdateDialog } from "./components/UpdateDialog";
-import { FileViewer } from "./components/FileViewer";
-import { AiSidebar } from "./components/AiSidebar";
-import { GitSidebar } from "./components/GitSidebar";
 import { WorkspaceStatusBar } from "./components/WorkspaceStatusBar";
 import { AppDivider } from "./components/AppDivider";
 import { useViewerStore } from "./stores/viewer-store";
@@ -42,16 +38,47 @@ import { isWeb } from "./lib/platform";
 const isMac = detectIsMac();
 const compactTitlebar = isMac && isTauri();
 
+// Panels that are closed most of the time load on first use, keeping
+// highlight.js/markdown and the settings UI out of the startup bundle.
+const FileViewer = lazy(() =>
+  import("./components/FileViewer").then((m) => ({ default: m.FileViewer }))
+);
+const AiSidebar = lazy(() =>
+  import("./components/AiSidebar").then((m) => ({ default: m.AiSidebar }))
+);
+const GitSidebar = lazy(() =>
+  import("./components/GitSidebar").then((m) => ({ default: m.GitSidebar }))
+);
+const WorkspacePalette = lazy(() =>
+  import("./components/WorkspacePalette").then((m) => ({ default: m.WorkspacePalette }))
+);
+const AgentOverview = lazy(() =>
+  import("./components/AgentOverview").then((m) => ({ default: m.AgentOverview }))
+);
+const UpdateDialog = lazy(() =>
+  import("./components/UpdateDialog").then((m) => ({ default: m.UpdateDialog }))
+);
+
+/** Drop runtime titles/statuses of panes that left the projection. */
+function retainLivePaneRuntime(): void {
+  const live = new Set<string>();
+  for (const workspace of useWorkspaceStore.getState().workspaces) {
+    for (const tab of workspace.tabs) {
+      for (const id of collectLeafIds(tab.root)) live.add(id);
+    }
+  }
+  usePaneRuntimeStore.getState().retain(live);
+}
+
 export default function App() {
-  const workspaces = useWorkspaceStore((s) => s.workspaces);
-  const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
-  const splitActivePane = useWorkspaceStore((s) => s.splitActivePane);
-  const closePane = useWorkspaceStore((s) => s.closePane);
-  const removeTab = useWorkspaceStore((s) => s.removeTab);
-  const removeWorkspace = useWorkspaceStore((s) => s.removeWorkspace);
+  // Only the active workspace drives this component. The projection keeps
+  // unchanged workspaces' identity, so updates elsewhere do not re-render the
+  // terminal area; handlers read anything else from the store on demand.
+  const ws = useWorkspaceStore((s) =>
+    s.workspaces.find((w) => w.id === s.activeWorkspaceId)
+  );
   const addWorkspace = useWorkspaceStore((s) => s.addWorkspace);
-  const setActiveWorkspace = useWorkspaceStore((s) => s.setActiveWorkspace);
-  const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
+  const closePane = useWorkspaceStore((s) => s.closePane);
   const setActivePane = useWorkspaceStore((s) => s.setActivePane);
   const resizeSplit = useWorkspaceStore((s) => s.resizeSplit);
 
@@ -76,6 +103,7 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
+    const stopSync: Array<() => void> = [];
     (async () => {
       installGlobalErrorLogging();
       // The persisted user setting is the source of truth for verbosity (the
@@ -107,6 +135,7 @@ export default function App() {
         replaceHost: (hostId, documents) => {
           useWorkspaceStore.getState().applyAgentSnapshot(hostId, documents);
           pruneSessionsToWorkspaceProjection();
+          retainLivePaneRuntime();
         },
         upsert: (hostId, document) => {
           useWorkspaceStore.getState().applyAgentWorkspace(hostId, document);
@@ -115,7 +144,9 @@ export default function App() {
         remove: (hostId, workspaceId) => {
           useWorkspaceStore.getState().removeAgentWorkspace(hostId, workspaceId);
           pruneSessionsToWorkspaceProjection();
+          retainLivePaneRuntime();
         },
+        runtime: (changes) => usePaneRuntimeStore.getState().apply(changes),
       });
       await startWorkspaceSync(useWorkspaceStore.getState().workspaces);
       if (cancelled) return;
@@ -123,6 +154,7 @@ export default function App() {
       // measure fallback metrics and WebGL can bake fallback glyphs on macOS.
       await applyAppearance();
       if (cancelled) return;
+      stopSync.push(startAppearanceSync(), startConfigAutoSave());
       // drop scrollback snapshots whose panes no longer exist in the store
       const live = new Set<string>();
       for (const w of useWorkspaceStore.getState().workspaces) {
@@ -151,6 +183,7 @@ export default function App() {
     });
     return () => {
       cancelled = true;
+      for (const stop of stopSync) stop();
     };
   }, []);
 
@@ -172,8 +205,9 @@ export default function App() {
   useEffect(() => {
     if (!ready) return;
     async function reload() {
-      const changed = await loadConfigFromDisk();
-      if (changed) await applyAppearance();
+      // Appearance follows through startAppearanceSync when the file
+      // actually changed a setting.
+      await loadConfigFromDisk();
       void useGitStore.getState().refresh();
     }
     window.addEventListener("focus", reload);
@@ -207,7 +241,6 @@ export default function App() {
     });
   }, []);
 
-  const ws = workspaces.find((w) => w.id === activeWorkspaceId);
   const activeTab = ws?.tabs.find((t) => t.id === ws.activeTabId);
 
   // keyboard shortcuts: split / close pane
@@ -228,6 +261,9 @@ export default function App() {
         e.preventDefault();
         e.stopPropagation();
       };
+      const store = useWorkspaceStore.getState();
+      const { workspaces, activeWorkspaceId } = store;
+      const ws = workspaces.find((w) => w.id === activeWorkspaceId);
       switch (sc.action) {
         case "palette":
           consume();
@@ -246,7 +282,7 @@ export default function App() {
           return;
         case "newWorkspace":
           consume();
-          addWorkspace();
+          store.addWorkspace();
           return;
         case "newTab":
           consume();
@@ -257,7 +293,7 @@ export default function App() {
           const target = workspaces[sc.n - 1];
           if (target) {
             consume();
-            if (target.id !== activeWorkspaceId) setActiveWorkspace(target.id);
+            store.setActiveWorkspace(target.id);
           }
           return;
         }
@@ -267,7 +303,7 @@ export default function App() {
           const target = ws.tabs[sc.n - 1];
           if (target) {
             consume();
-            if (target.id !== ws.activeTabId) setActiveTab(ws.id, target.id);
+            store.setActiveTab(ws.id, target.id);
           }
           return;
         }
@@ -282,7 +318,7 @@ export default function App() {
           consume();
           useViewerStore.getState().drop(curTab.id);
           if (ws.tabs.length > 1 || workspaces.length > 1) {
-            removeTab(ws.id, ws.activeTabId);
+            store.removeTab(ws.id, ws.activeTabId);
           }
         }
         return;
@@ -290,41 +326,38 @@ export default function App() {
       switch (sc.action) {
         case "split":
           consume();
-          splitActivePane(ws.id, ws.activeTabId, sc.column ? "column" : "row");
+          store.splitActivePane(ws.id, ws.activeTabId, sc.column ? "column" : "row");
           return;
         case "search": {
           // open in-terminal search for the focused pane
           consume();
-          const tab = ws.tabs.find((t) => t.id === ws.activeTabId);
-          if (tab) setSearchPaneId(tab.activePaneId);
+          if (curTab) setSearchPaneId(curTab.activePaneId);
           return;
         }
         case "closePane": {
           // close the focused pane
           consume();
-          const tab = ws.tabs.find((t) => t.id === ws.activeTabId);
-          if (tab) {
-            disposeSession(tab.activePaneId);
-            closePane(ws.id, ws.activeTabId, tab.activePaneId);
+          if (curTab) {
+            disposeSession(curTab.activePaneId);
+            store.closePane(ws.id, ws.activeTabId, curTab.activePaneId);
           }
           return;
         }
         case "closeCascade": {
           // cascade close — pane → tab → workspace.
           consume();
-          const tab = ws.tabs.find((t) => t.id === ws.activeTabId);
-          if (!tab) return;
-          const leafIds = collectLeafIds(tab.root);
+          if (!curTab) return;
+          const leafIds = collectLeafIds(curTab.root);
           if (leafIds.length > 1) {
-            disposeSession(tab.activePaneId);
-            closePane(ws.id, ws.activeTabId, tab.activePaneId);
+            disposeSession(curTab.activePaneId);
+            store.closePane(ws.id, ws.activeTabId, curTab.activePaneId);
           } else if (ws.tabs.length > 1) {
             for (const id of leafIds) disposeSession(id);
-            removeTab(ws.id, ws.activeTabId);
+            store.removeTab(ws.id, ws.activeTabId);
           } else if (workspaces.length > 1) {
             for (const t of ws.tabs)
               for (const id of collectLeafIds(t.root)) disposeSession(id);
-            removeWorkspace(ws.id);
+            store.removeWorkspace(ws.id);
           }
           return;
         }
@@ -336,15 +369,7 @@ export default function App() {
     // the terminal untouched. See matchAppShortcut.
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [ws, workspaces, activeWorkspaceId, splitActivePane, closePane, removeTab, removeWorkspace, addWorkspace, setActiveWorkspace, setActiveTab]);
-
-  // refit terminals whenever the active tab's tree changes
-  useEffect(() => {
-    if (activeTab) {
-      const id = requestAnimationFrame(() => refitTree(activeTab.root));
-      return () => cancelAnimationFrame(id);
-    }
-  }, [activeTab?.root]);
+  }, []);
 
   // Whenever the active tab changes (switch via click / Cmd+K / new tab), its
   // focused pane is now on screen, so acknowledge any pending attention on it.
@@ -359,22 +384,11 @@ export default function App() {
     void useGitStore.getState().refresh();
   }, [activeTab?.id, activeTab?.activePaneId, gitOpen]);
 
-  // opening/closing the AI sidebar or dragging either app divider changes the
-  // terminal area's width, so refit the active tab's panes once layout settles.
-  useEffect(() => {
-    if (activeTab) {
-      const id = requestAnimationFrame(() => refitTree(activeTab.root));
-      return () => cancelAnimationFrame(id);
-    }
-  }, [aiOpen, aiWidth, sidebarWidth, sidebarCollapsed, gitOpen, gitWidth]);
-
-  // Stable callbacks passed into PaneRenderer / PaneTerminal. Without these,
-  // every App re-render (e.g. the 15s cwd snapshot tick that updates the
-  // workspace store) would hand PaneTerminal fresh arrow refs and trip its
-  // useEffect deps, tearing down and re-mounting the xterm session.
+  // Stable callbacks passed into PaneRenderer / PaneTerminal. Fresh identities
+  // would defeat their memoization. Terminals refit themselves through a
+  // ResizeObserver whenever splits, sidebars or dividers change their size.
   const wsId = ws?.id;
   const tabId = activeTab?.id;
-  const tabRoot = activeTab?.root;
   const onFocusPane = useCallback(
     (paneId: string) => {
       if (!wsId || !tabId) return;
@@ -395,17 +409,12 @@ export default function App() {
   );
   const onResizePane = useCallback(
     (splitId: string, sizes: number[]) => {
-      if (!wsId || !tabId || !tabRoot) return;
+      if (!wsId || !tabId) return;
       resizeSplit(wsId, tabId, splitId, sizes);
-      requestAnimationFrame(() => refitTree(tabRoot));
     },
-    [wsId, tabId, tabRoot, resizeSplit]
+    [wsId, tabId, resizeSplit]
   );
 
-  // Refit the active tab's panes after an app-divider drag commits its width.
-  const refitActive = useCallback(() => {
-    if (tabRoot) requestAnimationFrame(() => refitTree(tabRoot));
-  }, [tabRoot]);
   return (
     <div className={`app${compactTitlebar ? " compact-titlebar" : ""}${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
       <WorkspaceSidebar onOpenPalette={() => setPaletteOpen(true)} />
@@ -413,7 +422,6 @@ export default function App() {
         <AppDivider
           side="left"
           onDrag={(dx) => setSidebarWidth(sidebarWidth + dx)}
-          onDragEnd={refitActive}
         />
       )}
       <div className="main">
@@ -430,11 +438,13 @@ export default function App() {
             <div className="terminal-area">
               {activeTab ? (
                 activeTab.file ? (
-                  <FileViewer
-                    tabId={activeTab.id}
-                    file={activeTab.file}
-                    workspaceId={ws.id}
-                  />
+                  <Suspense fallback={null}>
+                    <FileViewer
+                      tabId={activeTab.id}
+                      file={activeTab.file}
+                      workspaceId={ws.id}
+                    />
+                  </Suspense>
                 ) : (
                   <PaneRenderer
                     node={activeTab.root}
@@ -473,29 +483,33 @@ export default function App() {
         <AppDivider
           side="right"
           onDrag={(dx) => setGitWidth(gitWidth - dx)}
-          onDragEnd={refitActive}
         />
       )}
-      {gitOpen && <GitSidebar />}
+      <Suspense fallback={null}>
+        {gitOpen && <GitSidebar />}
+      </Suspense>
       {aiOpen && (
         <AppDivider
           side="right"
           onDrag={(dx) => setAiWidth(aiWidth - dx)}
-          onDragEnd={refitActive}
         />
       )}
-      {aiOpen && <AiSidebar />}
-      {paletteOpen && (
-        <WorkspacePalette
-          onClose={() => setPaletteOpen(false)}
-          onOpenOverview={() => setOverviewOpen(true)}
-        />
-      )}
-      {overviewOpen && <AgentOverview onClose={() => setOverviewOpen(false)} />}
-      <UpdateDialog
-        open={updateDialogOpen}
-        onClose={() => setUpdateDialogOpen(false)}
-      />
+      <Suspense fallback={null}>
+        {aiOpen && <AiSidebar />}
+        {paletteOpen && (
+          <WorkspacePalette
+            onClose={() => setPaletteOpen(false)}
+            onOpenOverview={() => setOverviewOpen(true)}
+          />
+        )}
+        {overviewOpen && <AgentOverview onClose={() => setOverviewOpen(false)} />}
+        {updateDialogOpen && (
+          <UpdateDialog
+            open={updateDialogOpen}
+            onClose={() => setUpdateDialogOpen(false)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

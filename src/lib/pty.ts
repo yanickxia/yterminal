@@ -15,9 +15,16 @@ import {
   transportForWorkspace,
 } from "./workspace-sync";
 import { acceptOutputSequence } from "./remote-sequence";
+import { encodeCheckpointFrame, encodeInputFrame } from "./ui-frames";
 
 const SLOW_MS = 250;
 const CHECKPOINT_CHUNK = 256 * 1024;
+/**
+ * Bytes handed to xterm but not yet parsed. xterm discards writes beyond
+ * ~50 MB, so live output above this pauses the agent stream and resumes from
+ * the last parsed sequence once the parser has drained.
+ */
+const MAX_UNPARSED_BYTES = 16 * 1024 * 1024;
 const CONTROL_LEASE_ERRORS = new Set([
   "stale_control_lease",
   "control_expired",
@@ -48,6 +55,8 @@ export interface IPty {
   readonly readOnly: boolean;
   readonly replayingOutput: boolean;
   readonly controlConnectionId: string | undefined;
+  /** Sequence of the last byte xterm has parsed. */
+  readonly parsedSequence: number;
   write(data: string): void;
   resize(cols: number, rows: number): void;
   takeControl(): Promise<number>;
@@ -58,6 +67,8 @@ export interface IPty {
   waitForParserIdle(timeoutMs?: number): Promise<void>;
   isParserIdle(): boolean;
   acknowledgeData(data: Uint8Array): void;
+  /** xterm rejected `data`; drop its accounting and resynchronize. */
+  rejectData(data: Uint8Array): void;
   onData(cb: (data: Uint8Array) => void): { dispose(): void };
   onExit(cb: (e: { exitCode: number }) => void): { dispose(): void };
   onReset(cb: () => void): { dispose(): void };
@@ -68,6 +79,13 @@ export interface IPty {
   onFreshSpawn(cb: () => void): { dispose(): void };
   /** Fires after every attach replay has been fully parsed by xterm. */
   onReplayComplete(cb: () => void): { dispose(): void };
+  /**
+   * Fires at the start of every attach replay, before any of its bytes are
+   * emitted. `reset` means the agent replaces the whole screen.
+   */
+  onReplayBegin(cb: (reset: boolean) => void): { dispose(): void };
+  /** Fires once if the initial connection to the owner host fails. */
+  onUnavailable(cb: () => void): { dispose(): void };
 }
 
 class Emitter<T> {
@@ -102,6 +120,9 @@ class AgentPty implements IPty {
   private readonly readOnlyEmitter = new Emitter<boolean>();
   private readonly freshSpawnEmitter = new Emitter<void>();
   private readonly replayCompleteEmitter = new Emitter<void>();
+  private readonly replayBeginEmitter = new Emitter<boolean>();
+  private readonly unavailableEmitter = new Emitter<void>();
+  private unavailable = false;
   private readonly pendingData: Uint8Array[] = [];
   private readonly parseEnds = new Map<Uint8Array, number>();
   /** Replay chunks still waiting for xterm's write callback. */
@@ -114,6 +135,8 @@ class AgentPty implements IPty {
   private leaseEpoch = 0;
   private nextSeq = 0;
   private parsedSeq = 0;
+  private unparsedBytes = 0;
+  private connectGeneration = 0;
   private resetPending = false;
   private recovering = false;
   private exitCode: number | undefined;
@@ -147,6 +170,10 @@ class AgentPty implements IPty {
     const connect = async (host: HostTransport, resuming: boolean) => {
       if (this.disposed) return;
       if (host === this.host && this.sessionId) return;
+      // A reconnect can start while an older attempt is still awaiting. Only
+      // the newest attempt may change the subscription or session id.
+      const generation = ++this.connectGeneration;
+      const stale = () => this.disposed || generation !== this.connectGeneration;
       this.unsubscribe?.();
       this.unsubscribe = undefined;
       this.unsubscribeControl?.();
@@ -177,13 +204,14 @@ class AgentPty implements IPty {
       // workspace does not exist yet when its optimistic first pane mounts,
       // and a new split/tab must exist before the session can bind to it.
       await flushWorkspaceOperations(workspaceId);
-      if (this.disposed) return;
+      if (stale()) return;
       try {
         this.leaseEpoch = await host.ensureControl(
           workspaceId,
           hostId === "local"
         );
       } catch (error) {
+        if (stale()) return;
         if (hostId === "local") throw error;
         this.readOnly = true;
         this.readOnlyEmitter.fire(true);
@@ -199,12 +227,13 @@ class AgentPty implements IPty {
           );
         }
       }
-      if (this.disposed) return;
+      if (stale()) return;
 
       const candidateSessionId = this.sessionId ?? opt.sessionId;
       if (candidateSessionId) {
         try {
           if (resuming) await this.waitForParserIdle();
+          if (stale()) return;
           await this.attach(
             host,
             candidateSessionId,
@@ -213,13 +242,14 @@ class AgentPty implements IPty {
             resuming ? this.parsedSeq : null
           );
           await this.refreshSessionPid(host, candidateSessionId);
-          if (this.disposed) return;
+          if (stale()) return;
           logger.info(
             "pty",
             `agent reattached session=${this.sessionId} in ${Math.round(performance.now() - startedAt)}ms`
           );
           return;
         } catch (error) {
+          if (stale()) return;
           this.clearSessionSubscription();
           this.sessionId = undefined;
           if (this.readOnly) throw error;
@@ -249,6 +279,7 @@ class AgentPty implements IPty {
       if (response.kind !== "session_spawned") {
         throw new Error(`unexpected spawn response: ${response.kind}`);
       }
+      if (generation !== this.connectGeneration && !this.disposed) return;
       this.sessionId = response.data.session_id;
       this.pid = response.data.pid ?? undefined;
       if (this.disposed) {
@@ -279,6 +310,7 @@ class AgentPty implements IPty {
       this.nextSeq = 0;
       this.parsedSeq = 0;
       this.parseEnds.clear();
+      this.unparsedBytes = 0;
       this.resolveParserIdle();
       // This xterm may intentionally contain the legacy pre-agent snapshot.
       // A brand-new session starts at sequence zero, so preserve that buffer
@@ -301,6 +333,10 @@ class AgentPty implements IPty {
       await connect(host, false);
     })().catch((error) => {
       logger.error("pty", `agent spawn failed pane=${paneId}: ${String(error)}`);
+      if (!this.disposed && !this.sessionId) {
+        this.unavailable = true;
+        this.unavailableEmitter.fire(undefined);
+      }
     });
 
     this.unsubscribeTransport = subscribeHostTransport(hostId, (host) => {
@@ -331,19 +367,22 @@ class AgentPty implements IPty {
     return this.host?.connectionId;
   }
 
+  get parsedSequence(): number {
+    return this.parsedSeq;
+  }
+
   write(data: string) {
     if (this.disposed) return;
     void this.ready.then(async () => {
       if (this.disposed || !this.host || !this.sessionId || this.readOnly) return;
       const startedAt = performance.now();
-      await this.host.notify({
-        method: "input",
-        params: {
-          session_id: this.sessionId,
-          lease_epoch: this.leaseEpoch,
-          bytes: Array.from(new TextEncoder().encode(data)),
-        },
-      });
+      await this.host.notifyBytes(
+        encodeInputFrame(
+          this.sessionId,
+          this.leaseEpoch,
+          new TextEncoder().encode(data)
+        )
+      );
       const elapsed = performance.now() - startedAt;
       if (elapsed >= SLOW_MS) {
         logger.warn(
@@ -422,7 +461,7 @@ class AgentPty implements IPty {
   }
 
   checkpoint(data: string): void {
-    if (this.disposed) return;
+    if (this.disposed || this.readOnly) return;
     // The serialized xterm must include every byte represented by parsedSeq.
     // Callers normally await waitForParserIdle(); keep this guard as a final
     // defense against a replay/output callback racing the snapshot.
@@ -447,15 +486,12 @@ class AgentPty implements IPty {
             },
           });
           for (let offset = 0; offset < ansi.length; offset += CHECKPOINT_CHUNK) {
-            await host.request({
-              method: "checkpoint_chunk",
-              params: {
-                session_id: sessionId,
-                bytes: Array.from(
-                  ansi.subarray(offset, offset + CHECKPOINT_CHUNK)
-                ),
-              },
-            });
+            await host.requestBytes(
+              encodeCheckpointFrame(
+                sessionId,
+                ansi.subarray(offset, offset + CHECKPOINT_CHUNK)
+              )
+            );
           }
           await host.request({
             method: "checkpoint_end",
@@ -478,9 +514,26 @@ class AgentPty implements IPty {
     if (end === undefined) return;
     this.parseEnds.delete(data);
     this.replayPendingData.delete(data);
+    this.unparsedBytes = Math.max(0, this.unparsedBytes - data.length);
     this.parsedSeq = Math.max(this.parsedSeq, end);
     this.resolveParserIdle();
     this.maybeCompleteReplay();
+  }
+
+  rejectData(data: Uint8Array): void {
+    if (!this.parseEnds.delete(data)) return;
+    this.replayPendingData.delete(data);
+    this.unparsedBytes = Math.max(0, this.unparsedBytes - data.length);
+    logger.warn(
+      "pty",
+      `xterm rejected ${data.length} bytes session=${this.sessionId}; resynchronizing`
+    );
+    // The rejected bytes are already past nextSeq, so an incremental replay
+    // would skip them. Ask the agent for an authoritative reset instead.
+    void this.resynchronize(null).catch((error) =>
+      logger.warn("pty", `resynchronize failed: ${String(error)}`)
+    );
+    this.resolveParserIdle();
   }
 
   get replayingOutput(): boolean {
@@ -529,6 +582,16 @@ class AgentPty implements IPty {
     return this.replayCompleteEmitter.add(cb);
   }
 
+  onReplayBegin(cb: (reset: boolean) => void) {
+    return this.replayBeginEmitter.add(cb);
+  }
+
+  onUnavailable(cb: () => void) {
+    const disposable = this.unavailableEmitter.add(cb);
+    if (this.unavailable) cb();
+    return disposable;
+  }
+
   private handleEvent(event: AgentEvent): void {
     switch (event.event) {
       case "replay_begin":
@@ -539,10 +602,12 @@ class AgentPty implements IPty {
         if (event.data.reset) {
           this.parsedSeq = event.data.base_seq;
           this.parseEnds.clear();
+          this.unparsedBytes = 0;
           this.resolveParserIdle();
           if (this.resetEmitter.empty) this.resetPending = true;
           else this.resetEmitter.fire(undefined);
         }
+        this.replayBeginEmitter.fire(event.data.reset);
         break;
       case "checkpoint_chunk": {
         const data = toBytes(event.data.bytes);
@@ -621,8 +686,19 @@ class AgentPty implements IPty {
   }
 
   private emitData(data: Uint8Array): void {
+    if (this.parseEnds.has(data)) this.unparsedBytes += data.length;
     if (this.dataEmitter.empty) this.pendingData.push(data);
     else this.dataEmitter.fire(data);
+    // Never pause inside a replay: its checkpoint must be applied whole.
+    if (
+      this.unparsedBytes > MAX_UNPARSED_BYTES &&
+      !this.replayActive &&
+      this.replayPendingData.size === 0
+    ) {
+      void this.resynchronize("parsed").catch((error) =>
+        logger.warn("pty", `output backpressure resume failed: ${String(error)}`)
+      );
+    }
   }
 
   /**
@@ -749,24 +825,38 @@ class AgentPty implements IPty {
     this.resizeEmitter.fire({ cols, rows });
   }
 
-  private async recoverFromGap(): Promise<void> {
+  private recoverFromGap(): Promise<void> {
+    return this.resynchronize("parsed");
+  }
+
+  /**
+   * Stop the live stream, let xterm drain what it already has, then attach
+   * again — incrementally from the last parsed byte, or (`null`) with an
+   * authoritative reset when bytes were lost locally.
+   */
+  private async resynchronize(from: "parsed" | null): Promise<void> {
     if (this.recovering) return;
     this.recovering = true;
     try {
       await this.ready;
-      if (this.disposed || !this.host || !this.sessionId) return;
+      const host = this.host;
+      const sessionId = this.sessionId;
+      if (this.disposed || !host || !sessionId) return;
       // Stop delivering the old live stream, then wait until every byte that
       // was already queued into xterm has actually parsed. Reattaching from a
       // merely-received sequence would replay those bytes twice.
       this.clearSessionSubscription();
+      void host
+        .request({ method: "detach_session", params: { session_id: sessionId } })
+        .catch(() => {});
       await this.waitForParserIdle();
-      if (this.disposed || !this.host || !this.sessionId) return;
+      if (this.disposed || this.host !== host || this.sessionId !== sessionId) return;
       await this.attach(
-        this.host,
-        this.sessionId,
+        host,
+        sessionId,
         this.cols,
         this.rows,
-        this.parsedSeq
+        from === "parsed" ? this.parsedSeq : null
       );
     } finally {
       this.recovering = false;
@@ -782,6 +872,9 @@ class AgentPty implements IPty {
   ): Promise<void> {
     if (this.disposed) return;
     this.sessionId = sessionId;
+    // Never keep two subscriptions: a second listener would apply every
+    // replayed byte twice.
+    this.clearSessionSubscription();
     this.unsubscribe = host.subscribeSession(sessionId, (event) =>
       this.handleEvent(event)
     );

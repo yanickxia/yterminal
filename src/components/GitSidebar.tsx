@@ -5,7 +5,7 @@
 // after every shell command (OSC 7). Clicking a file expands its unified diff
 // inline. When the cwd isn't a git repo it renders a quiet placeholder.
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useGitStore } from "../stores/git-store";
 import { useLayoutStore } from "../stores/layout-store";
 import {
@@ -102,14 +102,27 @@ function parseDiff(text: string): DiffRow[] {
   return rows;
 }
 
+/**
+ * Rows drawn per diff. A regenerated lockfile can produce tens of thousands of
+ * lines, and every one becomes DOM nodes in a narrow sidebar.
+ */
+const MAX_DIFF_ROWS = 2_000;
+
 /** Render a unified diff as IDE-style rows with a line-number gutter. */
-function DiffView({ text, loading }: { text: string; loading: boolean }) {
+const DiffView = memo(function DiffView({
+  text,
+  loading,
+}: {
+  text: string;
+  loading: boolean;
+}) {
+  const rows = useMemo(() => parseDiff(text), [text]);
   if (loading) return <div className="git-diff-empty">Loading diff…</div>;
   if (!text.trim()) return <div className="git-diff-empty">No diff.</div>;
-  const rows = parseDiff(text);
+  const shown = rows.length > MAX_DIFF_ROWS ? rows.slice(0, MAX_DIFF_ROWS) : rows;
   return (
     <div className="git-diff">
-      {rows.map((r, i) =>
+      {shown.map((r, i) =>
         r.kind === "hunk" ? (
           <div key={i} className="git-diff-row git-diff-hunk">
             <span className="git-diff-gutter" aria-hidden="true" />
@@ -124,9 +137,14 @@ function DiffView({ text, loading }: { text: string; loading: boolean }) {
           </div>
         ),
       )}
+      {shown.length < rows.length && (
+        <div className="git-diff-empty">
+          {rows.length - shown.length} more lines not shown.
+        </div>
+      )}
     </div>
   );
-}
+});
 
 /**
  * Brand icon for an editor id. Returns a compact 16×16 SVG so the "Open with"

@@ -15,7 +15,7 @@ vi.mock("./workspace-sync", () => ({
   transportForWorkspace: () => ({ request: mocks.request }),
 }));
 
-import { paneProcessTree, agentSessionId, paneAgentEnv, processEnv } from "./agent";
+import { paneAgentEnv, processEnv } from "./agent";
 import { pathIsFile, readTextFile } from "./file-reader";
 import { gitDiff, gitStatus } from "./git";
 
@@ -85,13 +85,7 @@ describe("owner-host routing", () => {
     expect(mocks.invoke).toHaveBeenCalledTimes(1);
   });
 
-  it("routes process and coding-agent inspection to the owner agent", async () => {
-    expect(await paneProcessTree(99, "workspace", "session")).toEqual([
-      { pid: 2, ppid: 1, argv: ["claude"] },
-    ]);
-    expect(await agentSessionId("claude", "/remote", 2, "workspace")).toBe(
-      "remote-session"
-    );
+  it("never reads a remote process environment", async () => {
     expect(await processEnv(2, "workspace")).toEqual({});
     expect(mocks.request).not.toHaveBeenCalledWith(
       expect.objectContaining({ method: "process_env" })

@@ -1,8 +1,13 @@
 // workspace-store: owns the workspace -> tab -> pane-tree structure + persistence.
 
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import {
+  persist,
+  type PersistStorage,
+  type StorageValue,
+} from "zustand/middleware";
 import type {
+  PaneAgent,
   Tab,
   Workspace,
   PaneLeaf,
@@ -24,6 +29,7 @@ import {
 } from "../lib/pane-tree";
 import { useSettingsStore } from "./settings-store";
 import type {
+  SharedTab,
   WorkspaceDocument,
   WorkspaceOperation,
 } from "../lib/workspace-protocol";
@@ -165,12 +171,17 @@ interface WorkspaceState {
     splitId: string,
     sizes: number[]
   ) => void;
-  /** record the *current* shell cwd on a leaf so a restart respawns there. */
+  /**
+   * Record the *current* shell cwd on a leaf so a restart respawns there.
+   * `sync: false` updates only this client's projection (the owner daemon
+   * already tracks shell cwd itself).
+   */
   updatePaneCwd: (
     workspaceId: string,
     tabId: string,
     paneId: string,
-    cwd: string
+    cwd: string,
+    options?: { sync?: boolean }
   ) => void;
   /** Remember resume environment locally for the current owner generation. */
   setPaneAgentEnv: (
@@ -195,48 +206,128 @@ function syncOp(workspaceId: string, operation: WorkspaceOperation): void {
   queueWorkspaceOperation(workspaceId, operation);
 }
 
+/**
+ * Shared tab order of each workspace as last reported by its owner. `pinned`
+ * is local view state, so the local order can differ; reorders are translated
+ * back to this order before they are sent.
+ */
+const sharedTabOrder = new Map<string, string[]>();
+
+function sameRecord(
+  a: Record<string, string> | undefined,
+  b: Record<string, string> | undefined
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => a[key] === b[key]);
+}
+
+function sameAgent(a: PaneAgent | undefined, b: PaneAgent | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.kind === b.kind &&
+    a.command === b.command &&
+    a.sessionId === b.sessionId &&
+    a.instanceId === b.instanceId &&
+    sameRecord(a.env, b.env)
+  );
+}
+
+function sameItems<T>(a: readonly T[], b: readonly T[]): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index]);
+}
+
+/**
+ * Project an owner document onto this client's workspace. Unchanged tabs,
+ * splits and leaves keep their previous object identity, so selectors and
+ * memoized components only see the parts that actually changed. Runtime
+ * title/status fields are not copied here; they live in pane-runtime-store.
+ */
 function mergeAgentWorkspace(
   existing: Workspace | undefined,
   document: WorkspaceDocument,
   hostId: string
 ): Workspace {
-  const tabs: Tab[] = document.tabs.map((shared) => {
-    const previous = existing?.tabs.find((tab) => tab.id === shared.id);
-    const leafIds = collectLeafIds(shared.root);
-    const activePaneId =
-      previous && leafIds.includes(previous.activePaneId)
-        ? previous.activePaneId
-        : (leafIds[0] ?? "");
-    // Match leaves by ID even when another client moves them into a split.
-    const localLeaves = previous
-      ? new Map(collectLeaves(previous.root).map((leaf) => [leaf.id, leaf]))
-      : undefined;
-    const root = mergeAgentPaneTree(previous?.root, shared.root, localLeaves);
-    const runtimeTitle = findLeaf(root, activePaneId)?.runtimeTitle?.trim();
-    return {
-      ...shared,
-      root,
-      name:
-        !shared.customName && runtimeTitle ? runtimeTitle : shared.name,
-      customName: shared.customName ?? undefined,
-      icon: shared.icon ?? undefined,
-      file: shared.file ?? undefined,
-      pinned: previous?.pinned,
-      activePaneId,
-    };
-  });
+  sharedTabOrder.set(
+    document.id,
+    document.tabs.map((tab) => tab.id)
+  );
+  const previousTabs = new Map(existing?.tabs.map((tab) => [tab.id, tab]));
+  const merged = document.tabs.map((shared) =>
+    mergeAgentTab(previousTabs.get(shared.id), shared)
+  );
+  // Keep the "pinned tabs come first" invariant across projections.
+  const tabs = [
+    ...merged.filter((tab) => tab.pinned),
+    ...merged.filter((tab) => !tab.pinned),
+  ];
   const activeTabId =
     existing?.activeTabId && tabs.some((tab) => tab.id === existing.activeTabId)
       ? existing.activeTabId
       : (tabs[0]?.id ?? null);
+  const icon = document.icon ?? undefined;
+  if (
+    existing &&
+    existing.hostId === hostId &&
+    existing.name === document.name &&
+    existing.icon === icon &&
+    existing.activeTabId === activeTabId &&
+    sameItems(existing.tabs, tabs)
+  ) {
+    return existing;
+  }
   return {
     id: document.id,
     hostId,
     name: document.name,
-    icon: document.icon ?? undefined,
+    icon,
     tabs,
     activeTabId,
     pinned: existing?.pinned,
+  };
+}
+
+function mergeAgentTab(previous: Tab | undefined, shared: SharedTab): Tab {
+  const leafIds = collectLeafIds(shared.root);
+  const activePaneId =
+    previous && leafIds.includes(previous.activePaneId)
+      ? previous.activePaneId
+      : (leafIds[0] ?? "");
+  // Match leaves by ID even when another client moves them into a split.
+  const localLeaves = previous
+    ? new Map(collectLeaves(previous.root).map((leaf) => [leaf.id, leaf]))
+    : undefined;
+  const root = mergeAgentPaneTree(previous?.root, shared.root, localLeaves);
+  const customName = shared.customName ?? undefined;
+  const icon = shared.icon ?? undefined;
+  const file = shared.file ?? undefined;
+  if (
+    previous &&
+    previous.root === root &&
+    previous.name === shared.name &&
+    previous.customName === customName &&
+    previous.icon === icon &&
+    previous.cwd === shared.cwd &&
+    previous.activePaneId === activePaneId &&
+    (previous.file === file ||
+      (previous.file?.path === file?.path &&
+        previous.file?.language === file?.language &&
+        previous.file?.markdown === file?.markdown))
+  ) {
+    return previous;
+  }
+  return {
+    id: shared.id,
+    name: shared.name,
+    customName,
+    icon,
+    cwd: shared.cwd,
+    root,
+    file,
+    pinned: previous?.pinned,
+    activePaneId,
   };
 }
 
@@ -248,22 +339,35 @@ function mergeAgentPaneTree(
   if (shared.type === "leaf") {
     const local = localLeaves?.get(shared.id);
     const localAgent = local?.agent;
-    const sameAgent =
+    const sameGeneration =
       localAgent &&
       shared.agent &&
       localAgent.kind === shared.agent.kind &&
       (localAgent.instanceId || shared.agent.instanceId
         ? localAgent.instanceId === shared.agent.instanceId
         : localAgent.sessionId === shared.agent.sessionId);
+    const agent = sameGeneration
+      ? { ...shared.agent!, env: localAgent.env }
+      : (shared.agent ?? undefined);
+    const sessionId = shared.sessionId ?? undefined;
+    const agentName = local?.agentName;
+    if (
+      previous?.type === "leaf" &&
+      previous.id === shared.id &&
+      previous.cwd === shared.cwd &&
+      previous.sessionId === sessionId &&
+      previous.agentName === agentName &&
+      sameAgent(previous.agent, agent)
+    ) {
+      return previous;
+    }
     return {
-      ...shared,
-      agentName: local?.agentName,
-      sessionId: shared.sessionId ?? undefined,
-      runtimeStatus: shared.runtimeStatus ?? undefined,
-      runtimeTitle: shared.runtimeTitle ?? undefined,
-      agent: sameAgent
-        ? { ...shared.agent!, env: localAgent.env }
-        : (shared.agent ?? undefined),
+      type: "leaf",
+      id: shared.id,
+      cwd: shared.cwd,
+      sessionId,
+      agent,
+      agentName,
     };
   }
   const previousChildren =
@@ -276,19 +380,26 @@ function mergeAgentPaneTree(
       (child, index) => child.id === shared.children[index]?.id
     ) &&
     previous.sizes.length === shared.sizes.length;
-  return {
-    ...shared,
-    // Split proportions are client view state. Preserve this window's local
-    // override while the authoritative child structure remains identical.
-    sizes: keepLocalSizes ? previous.sizes : shared.sizes,
-    children: shared.children.map((child) =>
-      mergeAgentPaneTree(
-        previousChildren.find((candidate) => candidate.id === child.id),
-        child,
-        localLeaves
-      )
-    ),
-  };
+  // Split proportions are client view state. Preserve this window's local
+  // override while the authoritative child structure remains identical.
+  const sizes = keepLocalSizes ? previous.sizes : shared.sizes;
+  const children = shared.children.map((child) =>
+    mergeAgentPaneTree(
+      previousChildren.find((candidate) => candidate.id === child.id),
+      child,
+      localLeaves
+    )
+  );
+  if (
+    previous?.type === "split" &&
+    previous.id === shared.id &&
+    previous.direction === shared.direction &&
+    previous.sizes === sizes &&
+    sameItems(previous.children, children)
+  ) {
+    return previous;
+  }
+  return { ...shared, sizes, children };
 }
 
 /** helper: map over a specific tab inside a specific workspace */
@@ -361,6 +472,98 @@ function togglePinAndReorder<T extends { id: string; pinned?: boolean }>(
   return next;
 }
 
+/** Replace one host's workspaces with its owner snapshot, keeping local order. */
+function projectSnapshot(
+  state: Pick<WorkspaceState, "workspaces" | "activeWorkspaceId">,
+  hostId: string,
+  documents: WorkspaceDocument[]
+): Pick<WorkspaceState, "workspaces" | "activeWorkspaceId"> {
+  const existing = new Map(
+    state.workspaces.map((workspace) => [workspace.id, workspace])
+  );
+  const localOrder = new Map(
+    state.workspaces
+      .filter((workspace) => (workspace.hostId ?? "local") === hostId)
+      .map((workspace, index) => [workspace.id, index])
+  );
+  const retained = state.workspaces.filter(
+    (workspace) => (workspace.hostId ?? "local") !== hostId
+  );
+  const projected = documents
+    .map((document, agentIndex) => ({
+      workspace: mergeAgentWorkspace(existing.get(document.id), document, hostId),
+      order: localOrder.get(document.id) ?? localOrder.size + agentIndex,
+    }))
+    .sort((a, b) => a.order - b.order)
+    .map((item) => item.workspace);
+  const workspaces = [...retained, ...projected];
+  const activeWorkspaceId =
+    state.activeWorkspaceId &&
+    workspaces.some((workspace) => workspace.id === state.activeWorkspaceId)
+      ? state.activeWorkspaceId
+      : (workspaces[0]?.id ?? null);
+  return { workspaces, activeWorkspaceId };
+}
+
+type PersistedWorkspaceState = Pick<WorkspaceState, "workspaces" | "activeWorkspaceId">;
+
+const PERSIST_DELAY_MS = 500;
+let pendingPersist:
+  | { name: string; value: StorageValue<PersistedWorkspaceState> }
+  | undefined;
+let persistTimer: ReturnType<typeof setTimeout> | undefined;
+
+function writePendingPersist(): void {
+  const pending = pendingPersist;
+  pendingPersist = undefined;
+  if (!pending || typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(pending.name, JSON.stringify(pending.value));
+  } catch {
+    /* quota or storage unavailable; the agent remains authoritative */
+  }
+}
+
+/** Write the offline cache now (window close / unload). */
+export function flushWorkspacePersistence(): void {
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = undefined;
+  writePendingPersist();
+}
+
+// zustand's persist serializes the whole partialized state after every set,
+// including focus changes and projection updates. Coalesce those into at most
+// one serialization per PERSIST_DELAY_MS.
+const debouncedStorage: PersistStorage<PersistedWorkspaceState> = {
+  getItem: (name) => {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(name);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as StorageValue<PersistedWorkspaceState>;
+    } catch {
+      return null;
+    }
+  },
+  setItem: (name, value) => {
+    pendingPersist = { name, value };
+    if (!persistTimer) {
+      persistTimer = setTimeout(() => {
+        persistTimer = undefined;
+        writePendingPersist();
+      }, PERSIST_DELAY_MS);
+    }
+  },
+  removeItem: (name) => {
+    pendingPersist = undefined;
+    if (typeof localStorage !== "undefined") localStorage.removeItem(name);
+  },
+};
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("beforeunload", flushWorkspacePersistence);
+}
+
 export const useWorkspaceStore = create<WorkspaceState>()(
   persist(
     (set, get) => ({
@@ -422,7 +625,9 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         });
       },
 
-      setActiveWorkspace: (id) => set({ activeWorkspaceId: id }),
+      setActiveWorkspace: (id) => {
+        if (get().activeWorkspaceId !== id) set({ activeWorkspaceId: id });
+      },
       reorderWorkspace: (fromId, anchorId, side) =>
         set((s) => {
           // pinned-segment guard: refuse drops that would cross the pinned
@@ -617,29 +822,23 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       },
 
       setTabAutoName: (workspaceId, tabId, name) => {
-        let changed = false;
-        set((s) => {
-          // customName is an explicit user override — it always wins, so an
-          // auto title never clobbers it. Also skip no-op writes so a chatty
-          // agent redrawing the same title doesn't churn the store (and every
-          // subscribed component) on each identical update.
-          const ws = s.workspaces.find((w) => w.id === workspaceId);
-          const tab = ws?.tabs.find((t) => t.id === tabId);
-          if (!tab || tab.customName || tab.name === name) return s;
-          changed = true;
-          return {
-            workspaces: mapTab(s.workspaces, workspaceId, tabId, (t) => ({
-              ...t,
-              name,
-            })),
-          };
+        // customName is an explicit user override — it always wins, so an
+        // auto title never clobbers it. No-op writes are skipped before
+        // touching the store at all.
+        const tab = get()
+          .workspaces.find((w) => w.id === workspaceId)
+          ?.tabs.find((t) => t.id === tabId);
+        if (!tab || tab.customName || tab.name === name) return;
+        set((s) => ({
+          workspaces: mapTab(s.workspaces, workspaceId, tabId, (t) => ({
+            ...t,
+            name,
+          })),
+        }));
+        syncOp(workspaceId, {
+          op: "set_tab_auto_name",
+          data: { tab_id: tabId, name },
         });
-        if (changed) {
-          syncOp(workspaceId, {
-            op: "set_tab_auto_name",
-            data: { tab_id: tabId, name },
-          });
-        }
       },
 
       setTabIcon: (workspaceId, tabId, icon) => {
@@ -655,12 +854,15 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         });
       },
 
-      setActiveTab: (workspaceId, tabId) =>
+      setActiveTab: (workspaceId, tabId) => {
+        const workspace = get().workspaces.find((w) => w.id === workspaceId);
+        if (!workspace || workspace.activeTabId === tabId) return;
         set((s) => ({
           workspaces: s.workspaces.map((w) =>
             w.id === workspaceId ? { ...w, activeTabId: tabId } : w
           ),
-        })),
+        }));
+      },
 
       reorderTab: (workspaceId, fromId, anchorId, side) => {
         set((s) => ({
@@ -674,13 +876,20 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           }),
         }));
         const workspace = get().workspaces.find((item) => item.id === workspaceId);
-        const index = workspace?.tabs.findIndex((tab) => tab.id === fromId) ?? -1;
-        if (index >= 0) {
-          syncOp(workspaceId, {
-            op: "reorder_tab",
-            data: { tab_id: fromId, index },
-          });
-        }
+        const local = workspace?.tabs.map((tab) => tab.id) ?? [];
+        if (!local.includes(fromId)) return;
+        // Pinning reorders tabs only locally; translate the drop into the
+        // owner's tab order so other clients see the same relative move.
+        const shared = (sharedTabOrder.get(workspaceId) ?? local).filter(
+          (id) => id !== fromId
+        );
+        const anchor = shared.indexOf(anchorId);
+        const index =
+          anchor < 0 ? local.indexOf(fromId) : anchor + (side === "after" ? 1 : 0);
+        syncOp(workspaceId, {
+          op: "reorder_tab",
+          data: { tab_id: fromId, index },
+        });
       },
 
       toggleTabPin: (workspaceId, tabId) =>
@@ -828,13 +1037,18 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         });
       },
 
-      setActivePane: (workspaceId, tabId, paneId) =>
+      setActivePane: (workspaceId, tabId, paneId) => {
+        const tab = get()
+          .workspaces.find((w) => w.id === workspaceId)
+          ?.tabs.find((t) => t.id === tabId);
+        if (!tab || tab.activePaneId === paneId) return;
         set((s) => ({
           workspaces: mapTab(s.workspaces, workspaceId, tabId, (t) => ({
             ...t,
             activePaneId: paneId,
           })),
-        })),
+        }));
+      },
 
       resizeSplit: (workspaceId, tabId, splitId, sizes) => {
         set((s) => ({
@@ -845,16 +1059,27 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         }));
       },
 
-      updatePaneCwd: (workspaceId, tabId, paneId, cwd) => {
-        set((s) => ({
-          workspaces: mapTab(s.workspaces, workspaceId, tabId, (t) => ({
-            ...t,
-            root: setLeafCwd(t.root, paneId, cwd),
-            // also bump tab.cwd when the snapshot is for the tab's active pane,
-            // so future new-tab calls fall back to the most relevant directory
-            cwd: paneId === t.activePaneId ? cwd : t.cwd,
-          })),
-        }));
+      updatePaneCwd: (workspaceId, tabId, paneId, cwd, options) => {
+        const tab = get()
+          .workspaces.find((w) => w.id === workspaceId)
+          ?.tabs.find((t) => t.id === tabId);
+        const leaf = tab && findLeaf(tab.root, paneId);
+        const changed =
+          !!tab &&
+          !!leaf &&
+          (leaf.cwd !== cwd || (paneId === tab.activePaneId && tab.cwd !== cwd));
+        if (changed) {
+          set((s) => ({
+            workspaces: mapTab(s.workspaces, workspaceId, tabId, (t) => ({
+              ...t,
+              root: setLeafCwd(t.root, paneId, cwd),
+              // also bump tab.cwd when the snapshot is for the tab's active pane,
+              // so future new-tab calls fall back to the most relevant directory
+              cwd: paneId === t.activePaneId ? cwd : t.cwd,
+            })),
+          }));
+        }
+        if (options?.sync === false) return;
         syncOp(workspaceId, {
           op: "update_pane_cwd",
           data: { tab_id: tabId, pane_id: paneId, cwd },
@@ -902,63 +1127,37 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         return s.workspaces.find((w) => w.id === s.activeWorkspaceId);
       },
 
-      applyAgentSnapshot: (hostId, documents) =>
-        set((state) => {
-          const existing = new Map(
-            state.workspaces.map((workspace) => [workspace.id, workspace])
-          );
-          const localOrder = new Map(
-            state.workspaces
-              .filter(
-                (workspace) => (workspace.hostId ?? "local") === hostId
-              )
-              .map((workspace, index) => [workspace.id, index])
-          );
-          const retained = state.workspaces.filter(
-            (workspace) => (workspace.hostId ?? "local") !== hostId
-          );
-          const projected = documents
-            .map((document, agentIndex) => ({
-              workspace: mergeAgentWorkspace(
-                existing.get(document.id),
-                document,
-                hostId
-              ),
-              order:
-                localOrder.get(document.id) ??
-                localOrder.size + agentIndex,
-            }))
-            .sort((a, b) => a.order - b.order)
-            .map((item) => item.workspace);
-          const workspaces = [...retained, ...projected];
-          const activeWorkspaceId =
-            state.activeWorkspaceId &&
-            workspaces.some((workspace) => workspace.id === state.activeWorkspaceId)
-              ? state.activeWorkspaceId
-              : (workspaces[0]?.id ?? null);
-          return { workspaces, activeWorkspaceId };
-        }),
+      applyAgentSnapshot: (hostId, documents) => {
+        const state = get();
+        const next = projectSnapshot(state, hostId, documents);
+        if (
+          next.activeWorkspaceId === state.activeWorkspaceId &&
+          sameItems(next.workspaces, state.workspaces)
+        ) {
+          return;
+        }
+        set(next);
+      },
 
-      applyAgentWorkspace: (hostId, document) =>
-        set((state) => {
-          const index = state.workspaces.findIndex(
-            (workspace) => workspace.id === document.id
-          );
-          const merged = mergeAgentWorkspace(
-            index >= 0 ? state.workspaces[index] : undefined,
-            document,
-            hostId
-          );
-          if (index < 0) {
-            return {
-              workspaces: [...state.workspaces, merged],
-              activeWorkspaceId: state.activeWorkspaceId ?? merged.id,
-            };
-          }
-          const workspaces = state.workspaces.slice();
-          workspaces[index] = merged;
-          return { workspaces };
-        }),
+      applyAgentWorkspace: (hostId, document) => {
+        const state = get();
+        const index = state.workspaces.findIndex(
+          (workspace) => workspace.id === document.id
+        );
+        const existing = index >= 0 ? state.workspaces[index] : undefined;
+        const merged = mergeAgentWorkspace(existing, document, hostId);
+        if (merged === existing) return;
+        if (index < 0) {
+          set({
+            workspaces: [...state.workspaces, merged],
+            activeWorkspaceId: state.activeWorkspaceId ?? merged.id,
+          });
+          return;
+        }
+        const workspaces = state.workspaces.slice();
+        workspaces[index] = merged;
+        set({ workspaces });
+      },
 
       removeAgentWorkspace: (hostId, workspaceId) =>
         set((state) => {
@@ -979,6 +1178,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
     {
       name: "yterminal-workspaces",
       version: 6,
+      storage: debouncedStorage,
       partialize: (s) => ({
         workspaces: s.workspaces,
         activeWorkspaceId: s.activeWorkspaceId,

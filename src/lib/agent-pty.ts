@@ -1,5 +1,5 @@
 import type { Terminal } from "@xterm/xterm";
-import type { AgentKind, PaneLeaf } from "./types";
+import type { AgentKind, PaneLeaf, PaneRuntimeStatus } from "./types";
 
 export type PtyAgentState = "executing" | "waiting" | "attention" | "unknown";
 
@@ -142,10 +142,12 @@ export function detectAgentTitle(kind: AgentKind, title: string): PtyAgentObserv
   return null;
 }
 
-export function persistedPtyObservation(leaf: PaneLeaf): PtyAgentObservation {
+export function persistedPtyObservation(
+  leaf: PaneLeaf,
+  state: PaneRuntimeStatus | undefined = leaf.runtimeStatus
+): PtyAgentObservation {
   // Older daemons used runtimeStatus for hooks and have no process generation.
   if (!leaf.agent?.instanceId) return unknown;
-  const state = leaf.runtimeStatus;
   if (state === "working") return { state: "executing", source: "title", reason: "Owner daemon observed a busy agent title" };
   if (state === "permission") return { state: "attention", source: "title", reason: "Owner daemon observed an action-required title" };
   if (state === "idle") return { state: "waiting", source: "title", reason: "Owner daemon observed an idle agent title" };

@@ -4,8 +4,46 @@
 // one place.
 
 import { marked } from "marked";
-import hljs from "highlight.js";
-import DOMPurify from "dompurify";
+import hljs from "highlight.js/lib/core";
+import bash from "highlight.js/lib/languages/bash";
+import c from "highlight.js/lib/languages/c";
+import cpp from "highlight.js/lib/languages/cpp";
+import csharp from "highlight.js/lib/languages/csharp";
+import css from "highlight.js/lib/languages/css";
+import diff from "highlight.js/lib/languages/diff";
+import dockerfile from "highlight.js/lib/languages/dockerfile";
+import go from "highlight.js/lib/languages/go";
+import gradle from "highlight.js/lib/languages/gradle";
+import ini from "highlight.js/lib/languages/ini";
+import java from "highlight.js/lib/languages/java";
+import javascript from "highlight.js/lib/languages/javascript";
+import json from "highlight.js/lib/languages/json";
+import kotlin from "highlight.js/lib/languages/kotlin";
+import less from "highlight.js/lib/languages/less";
+import makefile from "highlight.js/lib/languages/makefile";
+import markdown from "highlight.js/lib/languages/markdown";
+import php from "highlight.js/lib/languages/php";
+import python from "highlight.js/lib/languages/python";
+import ruby from "highlight.js/lib/languages/ruby";
+import rust from "highlight.js/lib/languages/rust";
+import scss from "highlight.js/lib/languages/scss";
+import sql from "highlight.js/lib/languages/sql";
+import swift from "highlight.js/lib/languages/swift";
+import typescript from "highlight.js/lib/languages/typescript";
+import xml from "highlight.js/lib/languages/xml";
+import yaml from "highlight.js/lib/languages/yaml";
+import DOMPurify, { type Config } from "dompurify";
+
+// Only the languages VIEW_EXT_LANGUAGE can name (toml is an ini alias): the
+// full highlight.js bundle carries ~190 grammars, most of the viewer chunk.
+const LANGUAGES = {
+  bash, c, cpp, csharp, css, diff, dockerfile, go, gradle, ini, java,
+  javascript, json, kotlin, less, makefile, markdown, php, python, ruby, rust,
+  scss, sql, swift, typescript, xml, yaml,
+};
+for (const [name, language] of Object.entries(LANGUAGES)) {
+  hljs.registerLanguage(name, language);
+}
 
 /**
  * Render Markdown to sanitized HTML. We sanitize because the source is an
@@ -15,6 +53,23 @@ import DOMPurify from "dompurify";
 export function renderMarkdown(src: string): string {
   const raw = marked.parse(src, { async: false, gfm: true }) as string;
   return DOMPurify.sanitize(raw);
+}
+
+// Model output can be steered by whatever terminal text was attached to the
+// prompt, so rendering it must not fetch anything: an image source or CSS
+// url() would hand that text to a third party without a single click.
+const MODEL_OUTPUT: Config = {
+  FORBID_TAGS: [
+    "img", "picture", "source", "video", "audio", "track", "style", "svg",
+    "math", "form", "input", "button", "textarea", "select",
+  ],
+  FORBID_ATTR: ["style", "srcset", "background", "poster"],
+};
+
+/** Render an AI reply: Markdown with no element that loads a resource. */
+export function renderModelMarkdown(src: string): string {
+  const raw = marked.parse(src, { async: false, gfm: true }) as string;
+  return DOMPurify.sanitize(raw, MODEL_OUTPUT);
 }
 
 /**

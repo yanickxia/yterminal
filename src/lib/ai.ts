@@ -14,26 +14,6 @@ export interface AiMessage {
   content: string;
 }
 
-/**
- * Send a chat completion through the Rust proxy and resolve the assistant's
- * reply text. Rejects with a stringified error (bad key, unknown model, network
- * failure, non-2xx provider response) that the caller can show inline.
- */
-export async function aiChat(
-  provider: AiProvider,
-  messages: AiMessage[]
-): Promise<string> {
-  return invoke<string>("ai_chat", {
-    req: {
-      kind: provider.kind,
-      baseUrl: provider.baseUrl,
-      apiKey: provider.apiKey,
-      model: provider.model,
-      messages,
-    },
-  });
-}
-
 // --- streaming (P2) ---------------------------------------------------------
 
 /** One event pushed from the Rust streaming command; mirrors `AiStreamEvent`. */
@@ -131,7 +111,8 @@ export interface AiAssistantMessage {
 export async function aiChatTools(
   provider: AiProvider,
   messages: unknown[],
-  tools: AiTool[]
+  tools: AiTool[],
+  requestId?: string
 ): Promise<AiAssistantMessage> {
   return invoke<AiAssistantMessage>("ai_chat_tools", {
     req: {
@@ -141,6 +122,7 @@ export async function aiChatTools(
       model: provider.model,
       messages,
       tools,
+      requestId,
     },
   });
 }

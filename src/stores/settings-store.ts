@@ -178,7 +178,7 @@ interface SettingsState {
   githubMirror: string;
   /** updater-only HTTP(S) proxy URL */
   updateHttpProxy: string;
-  /** capture verbose (DEBUG/TRACE) debug logs; default on until opted out */
+  /** capture verbose (DEBUG/TRACE) debug logs while investigating a problem */
   debugVerbose: boolean;
   /** configured AI providers for the sidebar (see AiProvider) */
   aiProviders: AiProvider[];
@@ -240,7 +240,7 @@ export const useSettingsStore = create<SettingsState>()(
       autoDownloadUpdates: DEFAULT_AUTO_DOWNLOAD_UPDATES,
       githubMirror: DEFAULT_GITHUB_MIRROR,
       updateHttpProxy: DEFAULT_UPDATE_HTTP_PROXY,
-      debugVerbose: true,
+      debugVerbose: false,
       aiProviders: [],
       activeAiProviderId: "",
 
@@ -328,7 +328,7 @@ export const useSettingsStore = create<SettingsState>()(
         }),
       setActiveAiProvider: (id) => set({ activeAiProviderId: id }),
     }),
-    { name: "yterminal-settings", version: 9,
+    { name: "yterminal-settings", version: 10,
       // v4→v5: providers gained a `kind` field. Backfill "openai" so existing
       // configs keep working (they were all OpenAI-compatible before).
       // v5→v6: added a separate interface font (uiFontId). Backfill the "system"
@@ -338,6 +338,8 @@ export const useSettingsStore = create<SettingsState>()(
       // v7→v8: added agentStatusHooks (Claude Code hook install). Backfill the
       // default (on) so existing configs opt in like a fresh install.
       // v8→v9: added updater background-download and network settings.
+      // v9→v10: verbose logging became opt-in; it was on by default and wrote
+      // a DEBUG line per resize/IPC event for everyone.
       migrate: (persisted, version) => {
         const s = persisted as Partial<SettingsState> | undefined;
         if (s && version < 5 && Array.isArray(s.aiProviders)) {
@@ -365,6 +367,9 @@ export const useSettingsStore = create<SettingsState>()(
           if (typeof s.updateHttpProxy !== "string") {
             s.updateHttpProxy = DEFAULT_UPDATE_HTTP_PROXY;
           }
+        }
+        if (s && version < 10) {
+          s.debugVerbose = false;
         }
         return s as SettingsState;
       },

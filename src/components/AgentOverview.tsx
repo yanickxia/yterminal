@@ -2,19 +2,19 @@
 // agent 的 pane（含空闲），每卡内嵌该 pane 的终端尾部静态文本快照。点击 / 回车
 // 跳转到该 agent（切换 workspace/tab/pane、清除 attention、滚到底）并关闭浮层。
 //
-// 预览是静态快照：仅在挂载时对每个 pane 抓一次 getSessionText，取尾部若干行。
+// 预览是静态快照：仅在挂载时对每个 pane 读一次 getSessionTail 的尾部若干行。
 // 复用 WorkspacePalette 的 .modal-backdrop 浮层范式；网格用固定列数 OVERVIEW_COLS
 // 以让方向键的行/列换算确定。
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useWorkspaceStore } from "../stores/workspace-store";
 import { workspaceNavigationCopy } from "../lib/workspace-navigation-copy";
-import { clearAttentionMany } from "../stores/attention-store";
 import { useAgentPtyStore } from "../stores/agent-pty-store";
+import { usePaneRuntimeView } from "../stores/pane-runtime-store";
 import { collectAllAgents, OVERVIEW_COLS } from "../lib/agent-overview";
 import { type AgentKind } from "../lib/workspace-agents";
-import { collectLeafIds } from "../lib/pane-tree";
-import { getSessionText, scrollSessionToBottom } from "../lib/terminal-manager";
+import { getSessionTail } from "../lib/terminal-commands";
+import { navigateToPane } from "../lib/pane-navigation";
 
 const KIND_LABEL: Record<AgentKind, string> = {
   claude: "Claude",
@@ -28,18 +28,12 @@ const PREVIEW_LINES = 24;
 export function AgentOverview({ onClose }: { onClose: () => void }) {
   const copy = workspaceNavigationCopy();
   const workspaces = useWorkspaceStore((s) => s.workspaces);
-  const setActiveWorkspace = useWorkspaceStore((s) => s.setActiveWorkspace);
-  const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
-  const setActivePane = useWorkspaceStore((s) => s.setActivePane);
   const observations = useAgentPtyStore((s) => s.observations);
+  const runtime = usePaneRuntimeView();
 
   const entries = useMemo(
-    () =>
-      collectAllAgents(
-        workspaces,
-        observations
-      ),
-    [workspaces, observations]
+    () => collectAllAgents(workspaces, observations, runtime),
+    [workspaces, observations, runtime]
   );
 
   const [cursor, setCursor] = useState(0);
@@ -49,11 +43,7 @@ export function AgentOverview({ onClose }: { onClose: () => void }) {
   // 静态快照：仅挂载时抓一次每个 pane 的终端尾部文本。
   const previews = useMemo(() => {
     const map = new Map<string, string>();
-    for (const e of entries) {
-      const text = getSessionText(e.paneId);
-      const tail = text.split("\n").slice(-PREVIEW_LINES).join("\n").trim();
-      map.set(e.paneId, tail);
-    }
+    for (const e of entries) map.set(e.paneId, getSessionTail(e.paneId, PREVIEW_LINES));
     return map;
     // 故意只依赖挂载（entries 首帧）——不随信号变化重抓。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -76,13 +66,7 @@ export function AgentOverview({ onClose }: { onClose: () => void }) {
   }, [cursor]);
 
   function jumpTo(e: (typeof entries)[number]) {
-    setActiveWorkspace(e.workspaceId);
-    setActiveTab(e.workspaceId, e.tabId);
-    setActivePane(e.workspaceId, e.tabId, e.paneId);
-    const targetWs = workspaces.find((w) => w.id === e.workspaceId);
-    const targetTab = targetWs?.tabs.find((t) => t.id === e.tabId);
-    if (targetTab) clearAttentionMany(collectLeafIds(targetTab.root));
-    scrollSessionToBottom(e.paneId);
+    navigateToPane(e.workspaceId, e.tabId, e.paneId);
     onClose();
   }
 

@@ -1,13 +1,12 @@
 import { useWorkspaceStore } from "../stores/workspace-store";
-import { clearAttentionMany } from "../stores/attention-store";
 import { useAgentPtyStore } from "../stores/agent-pty-store";
+import { usePaneRuntimeView } from "../stores/pane-runtime-store";
 import {
   workspaceAgentSummary,
   type AgentKind,
   type AgentRunState,
 } from "../lib/workspace-agents";
-import { collectLeafIds } from "../lib/pane-tree";
-import { scrollSessionToBottom } from "../lib/terminal-manager";
+import { navigateToPane } from "../lib/pane-navigation";
 import { detectIsMac } from "../lib/link-modifier";
 import { workspaceNavigationCopy } from "../lib/workspace-navigation-copy";
 
@@ -37,27 +36,15 @@ export function WorkspaceStatusBar({
 }) {
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
   const workspaces = useWorkspaceStore((s) => s.workspaces);
-  const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
-  const setActivePane = useWorkspaceStore((s) => s.setActivePane);
   const observations = useAgentPtyStore((s) => s.observations);
+  const runtime = usePaneRuntimeView();
 
   const workspace = workspaces.find((w) => w.id === activeWorkspaceId);
-  const summary = workspaceAgentSummary(
-    workspace,
-    observations
-  );
+  const summary = workspaceAgentSummary(workspace, observations, runtime);
   if (summary.total === 0) return null;
 
-  // Jump to the pane running an agent: activate its tab + pane, acknowledge the
-  // whole tab's attention, and scroll the pane to the newest output (the prompt
-  // the agent is blocking on).
   function jumpTo(tabId: string, paneId: string) {
-    if (!workspace) return;
-    setActiveTab(workspace.id, tabId);
-    setActivePane(workspace.id, tabId, paneId);
-    const tab = workspace.tabs.find((t) => t.id === tabId);
-    if (tab) clearAttentionMany(collectLeafIds(tab.root));
-    scrollSessionToBottom(paneId);
+    if (workspace) navigateToPane(workspace.id, tabId, paneId);
   }
 
   return (

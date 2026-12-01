@@ -38,12 +38,6 @@ pub async fn install() -> Result<AgentServiceStatus, String> {
     status().await
 }
 
-/// Start the installed manager definition after a drained daemon has exited.
-pub async fn start_after_drain() -> Result<AgentServiceStatus, String> {
-    wait_until_stopped(Duration::from_secs(5)).await?;
-    start().await
-}
-
 pub async fn start() -> Result<AgentServiceStatus, String> {
     tokio::task::spawn_blocking(start_manager)
         .await
@@ -65,9 +59,7 @@ pub async fn stop() -> Result<AgentServiceStatus, String> {
 }
 
 async fn socket_running() -> bool {
-    tokio::net::UnixStream::connect(paths::socket_path())
-        .await
-        .is_ok()
+    paths::connect_default().await.is_ok()
 }
 
 async fn wait_until_running(timeout: Duration) -> Result<(), String> {

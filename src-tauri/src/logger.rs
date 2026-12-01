@@ -6,25 +6,24 @@
 //! renderer and agent lifecycle diagnostics still need one durable log.
 //!
 //! Design choices that matter:
-//!   * Every command here is a **synchronous** `#[tauri::command]`. Tauri runs
-//!     sync commands on a dedicated thread pool, independent of the tokio async
-//!     runtime, so logging + export keep working even if every async PTY task
-//!     is blocked. This is the whole point.
-//!   * State lives behind a `std::sync::Mutex` (not the async `Mutex`), for the
-//!     same reason — no `.await`, no runtime dependency.
-//!   * We keep an in-memory ring buffer (recent entries, cheap to dump) AND
-//!     append every entry to an on-disk file (full history across the session),
-//!     so an export captures both the live tail and the long backstory.
-//!   * The frontend funnels its own log entries here via `log_event`, so a
-//!     single export merges the Rust and JS timelines in chronological order.
+//!   * Callers never touch the file. `log` formats the line, appends it to an
+//!     in-memory ring and hands it to a dedicated writer thread, so logging
+//!     costs no syscall on the WebView's main thread or a Tokio worker and
+//!     keeps working while async PTY tasks are blocked.
+//!   * The writer batches whatever is queued into one buffered write and
+//!     flush, and rotates the file once it exceeds `MAX_LOG_BYTES` so a
+//!     long-running session cannot grow it without bound.
+//!   * The frontend batches its own entries into `log_events`, so a single
+//!     export merges the Rust and JS timelines in chronological order.
 //!   * We never log terminal *content* (could contain secrets) — only sizes,
 //!     pids, durations, and control metadata.
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,22 +31,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// the full history; this is just for a fast, allocation-bounded tail dump.
 const RING_CAPACITY: usize = 20_000;
 
-/// Truncate the on-disk log at startup if it has grown beyond this, so a
-/// long-lived install doesn't accumulate an unbounded file.
+/// Rotate the active file to `yterminal.log.1` beyond this size.
 const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
 
-/// `verbose` gates DEBUG/TRACE-level entries. Default ON: the bug we're chasing
-/// is rare, so we want maximum detail captured by default until the user opts
-/// out. Stored as an atomic so the hot logging path can check it without taking
-/// the mutex.
-static VERBOSE: AtomicBool = AtomicBool::new(true);
+/// `verbose` gates DEBUG/TRACE-level entries. Off by default; the Settings
+/// panel turns it on while investigating a problem. Stored as an atomic so the
+/// hot logging path can check it without taking a lock.
+static VERBOSE: AtomicBool = AtomicBool::new(false);
 
-struct LogState {
-    ring: VecDeque<String>,
-    file: Option<File>,
+enum WriterMessage {
+    Line(String),
+    Clear,
+    Flush(Sender<()>),
 }
 
-static STATE: OnceLock<Mutex<LogState>> = OnceLock::new();
+struct Logger {
+    ring: Mutex<VecDeque<String>>,
+    writer: Sender<WriterMessage>,
+}
+
+static LOGGER: OnceLock<Logger> = OnceLock::new();
 
 /// Directory that holds the log + exports.
 ///   macOS / Linux: $XDG_DATA_HOME/yterminal/logs  (or ~/.local/share/...)
@@ -69,27 +72,111 @@ fn active_log_path() -> PathBuf {
     log_dir().join("yterminal.log")
 }
 
-fn state() -> &'static Mutex<LogState> {
-    STATE.get_or_init(|| {
+fn rotated_log_path() -> PathBuf {
+    log_dir().join("yterminal.log.1")
+}
+
+fn logger() -> &'static Logger {
+    LOGGER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("yterminal-log-writer".into())
+            .spawn(move || write_loop(rx));
+        Logger {
+            ring: Mutex::new(VecDeque::with_capacity(RING_CAPACITY)),
+            writer: tx,
+        }
+    })
+}
+
+struct LogFile {
+    file: Option<BufWriter<File>>,
+    len: u64,
+}
+
+impl LogFile {
+    fn open() -> Self {
         let dir = log_dir();
         let _ = std::fs::create_dir_all(&dir);
         let path = active_log_path();
-        // start a fresh-ish file if the old one got huge
-        if let Ok(meta) = std::fs::metadata(&path) {
-            if meta.len() > MAX_LOG_BYTES {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
+        let len = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
-            .ok();
-        Mutex::new(LogState {
-            ring: VecDeque::with_capacity(RING_CAPACITY),
-            file,
-        })
-    })
+            .ok()
+            .map(BufWriter::new);
+        let mut log = Self { file, len };
+        if log.len > MAX_LOG_BYTES {
+            log.rotate();
+        }
+        log
+    }
+
+    fn write_line(&mut self, line: &str) {
+        if let Some(file) = self.file.as_mut() {
+            if writeln!(file, "{line}").is_ok() {
+                self.len = self.len.saturating_add(line.len() as u64 + 1);
+            }
+        }
+        if self.len > MAX_LOG_BYTES {
+            self.rotate();
+        }
+    }
+
+    fn rotate(&mut self) {
+        if let Some(mut file) = self.file.take() {
+            let _ = file.flush();
+        }
+        let _ = std::fs::rename(active_log_path(), rotated_log_path());
+        self.reopen_truncated();
+    }
+
+    fn reopen_truncated(&mut self) {
+        self.file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(active_log_path())
+            .ok()
+            .map(BufWriter::new);
+        self.len = 0;
+    }
+
+    fn flush(&mut self) {
+        if let Some(file) = self.file.as_mut() {
+            let _ = file.flush();
+        }
+    }
+}
+
+fn write_loop(rx: Receiver<WriterMessage>) {
+    let mut log = LogFile::open();
+    while let Ok(first) = rx.recv() {
+        let mut next = Some(first);
+        while let Some(message) = next.take() {
+            match message {
+                WriterMessage::Line(line) => log.write_line(&line),
+                WriterMessage::Clear => {
+                    log.file = None;
+                    let _ = std::fs::remove_file(rotated_log_path());
+                    log.reopen_truncated();
+                }
+                WriterMessage::Flush(done) => {
+                    log.flush();
+                    let _ = done.send(());
+                }
+            }
+            next = rx.try_recv().ok();
+        }
+        // One flush per drained burst keeps the file current without a
+        // syscall per line.
+        log.flush();
+    }
+}
+
+fn send(message: WriterMessage) {
+    let _ = logger().writer.send(message);
 }
 
 fn now_millis() -> u128 {
@@ -147,18 +234,16 @@ pub fn log(level: &str, source: &str, message: &str) {
         source,
         message
     );
-    if let Ok(mut st) = state().lock() {
-        if st.ring.len() >= RING_CAPACITY {
-            st.ring.pop_front();
+    if let Ok(mut ring) = logger().ring.lock() {
+        if ring.len() >= RING_CAPACITY {
+            ring.pop_front();
         }
-        st.ring.push_back(line.clone());
-        if let Some(f) = st.file.as_mut() {
-            let _ = writeln!(f, "{}", line);
-            let _ = f.flush();
-        }
+        ring.push_back(line.clone());
     }
-    // Mirror to stderr so `tauri dev` consoles see it too; harmless in release.
-    eprintln!("{}", line);
+    // Mirror to stderr so `tauri dev` consoles see it too.
+    #[cfg(debug_assertions)]
+    eprintln!("{line}");
+    send(WriterMessage::Line(line));
 }
 
 /// Convenience wrappers for Rust call sites.
@@ -171,23 +256,39 @@ pub fn warn(source: &str, message: &str) {
 pub fn error(source: &str, message: &str) {
     log("ERROR", source, message);
 }
+#[allow(dead_code)]
 pub fn debug(source: &str, message: &str) {
     log("DEBUG", source, message);
 }
+
+/// Block until every line queued so far is on disk.
+fn flush_to_disk() {
+    let (done, wait) = mpsc::channel();
+    send(WriterMessage::Flush(done));
+    let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+}
+
 // ============================================================================
-// Tauri commands (all synchronous on purpose — see module docs).
+// Tauri commands. They only format and enqueue, so they never block on disk.
 // ============================================================================
 
-/// Push a single log entry originating in the frontend. The frontend stamps its
-/// own ISO timestamp into `message`-adjacent fields, but we re-stamp on arrival
-/// so ordering stays consistent with Rust-side entries.
-#[tauri::command]
-pub fn log_event(level: String, source: String, message: String) {
-    log(&level, &source, &message);
+#[derive(serde::Deserialize)]
+pub struct LogEntry {
+    level: String,
+    source: String,
+    message: String,
+}
+
+/// Push a batch of frontend log entries in one IPC round trip.
+#[tauri::command(async)]
+pub fn log_events(entries: Vec<LogEntry>) {
+    for entry in entries {
+        log(&entry.level, &entry.source, &entry.message);
+    }
 }
 
 /// Toggle verbose (DEBUG/TRACE) capture at runtime, from the Settings panel.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_log_verbose(verbose: bool) {
     VERBOSE.store(verbose, Ordering::Relaxed);
     log(
@@ -198,65 +299,58 @@ pub fn set_log_verbose(verbose: bool) {
 }
 
 /// Read the current verbose flag (so the UI can reflect the real backend state).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_log_verbose() -> bool {
     VERBOSE.load(Ordering::Relaxed)
 }
 
 /// Absolute path of the directory holding the log + exports (for the UI).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn log_dir_path() -> String {
     log_dir().to_string_lossy().to_string()
 }
 
-/// Wipe the in-memory ring and the on-disk log file. Returns nothing useful;
-/// best-effort.
-#[tauri::command]
+/// Wipe the in-memory ring and the on-disk log files. Best-effort.
+#[tauri::command(async)]
 pub fn clear_logs() -> Result<(), String> {
-    if let Ok(mut st) = state().lock() {
-        st.ring.clear();
-        // reopen the file truncated
-        let path = active_log_path();
-        let _ = std::fs::remove_file(&path);
-        st.file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .ok();
+    if let Ok(mut ring) = logger().ring.lock() {
+        ring.clear();
     }
+    send(WriterMessage::Clear);
     log("INFO", "logger", "logs cleared");
     Ok(())
 }
 
-/// Write a timestamped snapshot of the full on-disk log to an `export-*.log`
-/// file in the log directory and return its absolute path. Falls back to the
-/// in-memory ring if the on-disk file can't be read. This is the command the
-/// "Export logs" button calls.
+/// Write a timestamped snapshot of the on-disk log (previous rotation first) to
+/// an `export-*.log` file in the log directory and return its absolute path.
+/// Falls back to the in-memory ring if nothing is on disk. This is the command
+/// the "Export logs" button calls.
 #[tauri::command]
-pub fn export_logs() -> Result<String, String> {
+pub async fn export_logs() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(export_logs_blocking)
+        .await
+        .map_err(|e| format!("export logs task: {e}"))?
+}
+
+fn export_logs_blocking() -> Result<String, String> {
     log("INFO", "logger", "export requested");
     let dir = log_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    flush_to_disk();
 
-    // Prefer the on-disk file (full history). Flush the current handle first so
-    // the freshest lines are included.
-    let body: String = {
-        if let Ok(mut st) = state().lock() {
-            if let Some(f) = st.file.as_mut() {
-                let _ = f.flush();
-            }
+    let mut body = String::new();
+    for path in [rotated_log_path(), active_log_path()] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            body.push_str(&text);
         }
-        match std::fs::read_to_string(active_log_path()) {
-            Ok(s) if !s.trim().is_empty() => s,
-            _ => {
-                // fall back to whatever is in the ring
-                state()
-                    .lock()
-                    .map(|st| st.ring.iter().cloned().collect::<Vec<_>>().join("\n"))
-                    .unwrap_or_default()
-            }
-        }
-    };
+    }
+    if body.trim().is_empty() {
+        body = logger()
+            .ring
+            .lock()
+            .map(|ring| ring.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default();
+    }
 
     let stamp = fmt_utc(now_millis()).replace([':'], "-").replace('.', "-");
     let out = dir.join(format!("export-{stamp}.log"));

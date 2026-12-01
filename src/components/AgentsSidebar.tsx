@@ -1,11 +1,10 @@
 import { useMemo, useState } from "react";
 import { useWorkspaceStore } from "../stores/workspace-store";
 import { useAgentPtyStore } from "../stores/agent-pty-store";
+import { usePaneRuntimeView } from "../stores/pane-runtime-store";
 import { useHostStore } from "../stores/host-store";
-import { clearAttentionMany } from "../stores/attention-store";
 import { collectAllAgents, type AgentOverviewEntry } from "../lib/agent-overview";
-import { collectLeafIds } from "../lib/pane-tree";
-import { focusSession, scrollSessionToBottom } from "../lib/terminal-manager";
+import { navigateToPane } from "../lib/pane-navigation";
 import type { AgentKind } from "../lib/types";
 import { ContextMenu } from "./ContextMenu";
 
@@ -27,7 +26,11 @@ export function AgentsSidebar({ hostLabels }: { hostLabels: ReadonlyMap<string, 
   const [filter, setFilter] = useState<Filter>("all");
   const [editing, setEditing] = useState<{ key: string; draft: string } | null>(null);
   const [menu, setMenu] = useState<{ key: string; x: number; y: number } | null>(null);
-  const entries = useMemo(() => collectAllAgents(workspaces, observations), [workspaces, observations]);
+  const runtime = usePaneRuntimeView();
+  const entries = useMemo(
+    () => collectAllAgents(workspaces, observations, runtime),
+    [workspaces, observations, runtime]
+  );
   const online = (entry: AgentOverviewEntry) => entry.hostId === "local" || hostRuntime[entry.hostId]?.status === "online";
   const working = entries.filter((entry) => online(entry) && entry.state === "executing").length;
   const waiting = entries.filter((entry) => online(entry) && (entry.state === "waiting" || entry.state === "attention")).length;
@@ -48,18 +51,7 @@ export function AgentsSidebar({ hostLabels }: { hostLabels: ReadonlyMap<string, 
   }
 
   function jump(entry: AgentOverviewEntry) {
-    const store = useWorkspaceStore.getState();
-    store.setActiveWorkspace(entry.workspaceId);
-    store.setActiveTab(entry.workspaceId, entry.tabId);
-    store.setActivePane(entry.workspaceId, entry.tabId, entry.paneId);
-    const tab = workspaces.find((workspace) => workspace.id === entry.workspaceId)?.tabs.find((tab) => tab.id === entry.tabId);
-    if (tab) clearAttentionMany(collectLeafIds(tab.root));
-    scrollSessionToBottom(entry.paneId);
-    requestAnimationFrame(() => {
-      const current = useWorkspaceStore.getState().activeWorkspace();
-      const activeTab = current?.tabs.find((tab) => tab.id === current.activeTabId);
-      if (activeTab?.activePaneId === entry.paneId) focusSession(entry.paneId);
-    });
+    navigateToPane(entry.workspaceId, entry.tabId, entry.paneId);
   }
 
   return (

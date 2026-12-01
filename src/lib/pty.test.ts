@@ -336,3 +336,79 @@ describe("AgentPty control takeover", () => {
     pty.detach();
   });
 });
+
+describe("AgentPty flow control", () => {
+  beforeEach(() => mocks.reset());
+
+  async function attachedPty() {
+    const pty = spawn("/bin/sh", [], {
+      workspaceId: "workspace",
+      paneId: "pane",
+      hostId: "local",
+      sessionId: "session",
+    });
+    await vi.waitFor(() => expect(attachRequests()).toHaveLength(1));
+    const chunks: Uint8Array[] = [];
+    pty.onData((data) => chunks.push(data));
+    mocks.host.request.mockClear();
+    return { pty, chunks };
+  }
+
+  function attachRequests() {
+    return mocks.host.request.mock.calls
+      .map(([request]) => request)
+      .filter((request) => request.method === "attach_session");
+  }
+
+  function output(startSeq: number, bytes: Uint8Array) {
+    mocks.fireSession({
+      event: "output",
+      data: { session_id: "session", start_seq: startSeq, bytes },
+    });
+  }
+
+  it("pauses a stream xterm cannot keep up with and resumes after the parsed bytes", async () => {
+    const { pty, chunks } = await attachedPty();
+    const size = 9 * 1024 * 1024;
+    output(0, new Uint8Array(size));
+    output(size, new Uint8Array(size));
+
+    await vi.waitFor(() =>
+      expect(mocks.host.request).toHaveBeenCalledWith({
+        method: "detach_session",
+        params: { session_id: "session" },
+      })
+    );
+    expect(attachRequests()).toHaveLength(0);
+    pty.acknowledgeData(chunks[0]);
+    await Promise.resolve();
+    expect(attachRequests()).toHaveLength(0);
+    pty.acknowledgeData(chunks[1]);
+
+    await vi.waitFor(() => expect(attachRequests()).toHaveLength(1));
+    expect(attachRequests()[0].params.after_seq).toBe(2 * size);
+    pty.detach();
+  });
+
+  it("asks for an authoritative reset when xterm rejects a chunk", async () => {
+    const { pty, chunks } = await attachedPty();
+    output(0, new Uint8Array([65, 66]));
+    pty.rejectData(chunks[0]);
+
+    await vi.waitFor(() => expect(attachRequests()).toHaveLength(1));
+    expect(attachRequests()[0].params.after_seq).toBeNull();
+    pty.detach();
+  });
+
+  it("recovers a sequence gap incrementally from the last parsed byte", async () => {
+    const { pty, chunks } = await attachedPty();
+    output(0, new Uint8Array([65]));
+    pty.acknowledgeData(chunks[0]);
+    output(5, new Uint8Array([66]));
+
+    await vi.waitFor(() => expect(attachRequests()).toHaveLength(1));
+    expect(attachRequests()[0].params.after_seq).toBe(1);
+    expect(chunks).toHaveLength(1);
+    pty.detach();
+  });
+});

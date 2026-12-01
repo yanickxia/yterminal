@@ -9,7 +9,14 @@ use axum::{
     Form, Router,
 };
 use serde::{Deserialize, Serialize};
-use std::{env, fs, io, os::unix::fs::OpenOptionsExt, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    env, fs, io,
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tower_http::services::ServeDir;
@@ -19,18 +26,51 @@ use yterminal::{
     remote_protocol::{
         AgentHello, EventBody, RemoteError, RequestBody, ResponseBody, MAX_FRAME_BYTES,
     },
+    ui_frames,
 };
 
 const COOKIE: &str = "yterminal_session";
 const LOGIN_PAGE: &str = include_str!("web-login.html");
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+const MIN_TOKEN_LEN: usize = 16;
+const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+const MAX_SESSIONS: usize = 64;
+const MAX_BINARY_BATCH: usize = 1024 * 1024;
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 struct AppState {
     index: String,
     token: String,
-    session: String,
+    sessions: Mutex<HashMap<String, Instant>>,
+    failures: Mutex<u32>,
     origin: Option<String>,
+}
+
+impl AppState {
+    fn new_session(&self) -> String {
+        let id = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.retain(|_, created| created.elapsed() < SESSION_TTL);
+        if sessions.len() >= MAX_SESSIONS {
+            if let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, created)| **created)
+                .map(|(id, _)| id.clone())
+            {
+                sessions.remove(&oldest);
+            }
+        }
+        sessions.insert(id.clone(), Instant::now());
+        id
+    }
+
+    fn valid_session(&self, candidate: &str) -> bool {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.iter().any(|(id, created)| {
+            created.elapsed() < SESSION_TTL && bool::from(id.as_bytes().ct_eq(candidate.as_bytes()))
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -106,10 +146,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(token) if !token.trim().is_empty() => token.trim().to_owned(),
         _ => load_or_create_token(PathBuf::from(env::var("YTERMINAL_WEB_TOKEN_FILE")?))?,
     };
+    if token.len() < MIN_TOKEN_LEN {
+        return Err(format!(
+            "YTERMINAL_WEB_TOKEN must be at least {MIN_TOKEN_LEN} characters; it is the only barrier to a shell"
+        )
+        .into());
+    }
     let state = Arc::new(AppState {
         index: fs::read_to_string(assets.join("index.html"))?,
         token,
-        session: Uuid::new_v4().to_string(),
+        sessions: Mutex::new(HashMap::new()),
+        failures: Mutex::new(0),
         origin,
     });
     let app = Router::new()
@@ -154,9 +201,10 @@ fn authorized(headers: &HeaderMap, state: &AppState) -> bool {
     headers.get_all(header::COOKIE).iter().any(|cookies| {
         cookies.to_str().is_ok_and(|cookies| {
             cookies.split(';').any(|cookie| {
-                cookie.trim().split_once('=').is_some_and(|(key, value)| {
-                    key == COOKIE && bool::from(value.as_bytes().ct_eq(state.session.as_bytes()))
-                })
+                cookie
+                    .trim()
+                    .split_once('=')
+                    .is_some_and(|(key, value)| key == COOKIE && state.valid_session(value))
             })
         })
     })
@@ -172,15 +220,28 @@ fn same_origin(headers: &HeaderMap, state: &AppState) -> bool {
     if let Some(expected) = &state.origin {
         return origin == expected;
     }
+    let Some(host) = headers.get(header::HOST).and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    // Without a configured origin only loopback names and IP literals are
+    // accepted: a DNS-rebinding page always arrives under its own domain name.
+    if !rebinding_safe_host(host) {
+        return false;
+    }
     origin.parse::<Uri>().is_ok_and(|uri| {
         uri.scheme_str() == Some("http")
-            && uri.authority().is_some_and(|authority| {
-                headers
-                    .get(header::HOST)
-                    .and_then(|value| value.to_str().ok())
-                    == Some(authority.as_str())
-            })
+            && uri
+                .authority()
+                .is_some_and(|authority| authority.as_str() == host)
     })
+}
+
+fn rebinding_safe_host(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok()
 }
 
 async fn index(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -199,6 +260,8 @@ fn page(status: StatusCode, html: String) -> Response {
             (header::CACHE_CONTROL, "no-store"),
             (header::X_FRAME_OPTIONS, "DENY"),
             (header::REFERRER_POLICY, "same-origin"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),
         ],
         Html(html),
     )
@@ -214,11 +277,20 @@ async fn login(
         return StatusCode::FORBIDDEN.into_response();
     }
     if !bool::from(form.token.trim().as_bytes().ct_eq(state.token.as_bytes())) {
+        // Exponential delay per consecutive failure throttles token guessing.
+        let failures = {
+            let mut failures = state.failures.lock().unwrap_or_else(|e| e.into_inner());
+            *failures = failures.saturating_add(1);
+            *failures
+        };
+        let delay = Duration::from_millis(200u64.saturating_mul(1 << failures.min(5)));
+        tokio::time::sleep(delay.min(Duration::from_secs(5))).await;
         return page(
             StatusCode::UNAUTHORIZED,
             LOGIN_PAGE.replace("{{error}}", "Invalid access token."),
         );
     }
+    *state.failures.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     let secure = if state
         .origin
         .as_ref()
@@ -235,7 +307,7 @@ async fn login(
                 header::SET_COOKIE,
                 format!(
                     "{COOKIE}={}; Path=/; HttpOnly; SameSite=Strict{secure}",
-                    state.session
+                    state.new_session()
                 ),
             ),
         ],
@@ -311,27 +383,48 @@ async fn handle_connection(mut ws: WebSocket) {
         return;
     }
 
-    // Keep draining output while an attach or other request is in flight.
-    // One ordered worker preserves input, checkpoint and workspace operations.
-    let (requests, mut request_rx) = mpsc::channel::<BrowserMessage>(128);
-    let (replies, mut reply_rx) = mpsc::channel(128);
+    // Requests are forwarded to the agent in arrival order but answered as
+    // they complete, so one slow attach replay or git query never holds up
+    // keystrokes. Successful notifications are not acknowledged at all.
+    let (requests, mut request_rx) = mpsc::channel::<BrowserRequest>(1024);
+    let (replies, mut reply_rx) = mpsc::channel(1024);
     let worker = tokio::spawn(async move {
-        while let Some(message) = request_rx.recv().await {
-            let (id, result) = match message {
-                BrowserMessage::Request { id, request } => {
-                    (id, client.request(request).await.map(Some))
+        while let Some(BrowserRequest { id, request, notify }) = request_rx.recv().await {
+            if notify {
+                if let Err(error) = client.notify(request).await {
+                    if replies
+                        .send(GatewayMessage::Response {
+                            id,
+                            result: Err(error),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-                BrowserMessage::Notify { id, request } => {
-                    (id, client.notify(request).await.map(|()| None))
+                continue;
+            }
+            match client.start_request(request).await {
+                Ok(pending) => {
+                    let replies = replies.clone();
+                    tokio::spawn(async move {
+                        let result = pending.await.map(Some);
+                        let _ = replies.send(GatewayMessage::Response { id, result }).await;
+                    });
                 }
-                BrowserMessage::Connect { .. } => break,
-            };
-            if replies
-                .send(GatewayMessage::Response { id, result })
-                .await
-                .is_err()
-            {
-                break;
+                Err(error) => {
+                    if replies
+                        .send(GatewayMessage::Response {
+                            id,
+                            result: Err(error),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -340,26 +433,56 @@ async fn handle_connection(mut ws: WebSocket) {
         KEEPALIVE_INTERVAL,
     );
     loop {
-        let message = tokio::select! {
+        let outbound = tokio::select! {
             inbound = ws.recv() => {
-                match inbound {
-                    Some(Ok(Message::Text(text))) => {
-                        let Ok(message) = serde_json::from_str(&text) else { break };
-                        if requests.try_send(message).is_err() { break; }
-                    }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                let request = match inbound {
+                    Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
+                        Ok(BrowserMessage::Request { id, request }) => BrowserRequest { id, request, notify: false },
+                        Ok(BrowserMessage::Notify { id, request }) => BrowserRequest { id, request, notify: true },
+                        _ => break,
+                    },
+                    Some(Ok(Message::Binary(bytes))) => match decode_binary_request(&bytes) {
+                        Ok(request) => request,
+                        Err(_) => break,
+                    },
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     _ => break,
-                }
+                };
+                if requests.try_send(request).is_err() { break; }
                 continue;
             }
             event = event_rx.recv() => match event {
-                Some(AgentClientEvent::Message(payload)) => GatewayMessage::Agent { payload },
-                Some(AgentClientEvent::Diagnostic(message)) => GatewayMessage::Diagnostic {
-                    payload: ConnectionMessage { message },
-                },
-                Some(AgentClientEvent::Disconnected(message)) => GatewayMessage::Disconnected {
-                    payload: ConnectionMessage { message },
-                },
+                Some(event) => {
+                    // Pack every byte event already queued into one binary
+                    // frame; JSON events flush the pending frame first so the
+                    // stream order is preserved.
+                    let mut batch = Vec::new();
+                    let mut pending = Some(event);
+                    let mut json = None;
+                    while let Some(event) = pending.take() {
+                        match event {
+                            AgentClientEvent::Message(body) if ui_frames::encode_event(&body, &mut batch) => {
+                                if batch.len() < MAX_BINARY_BATCH {
+                                    pending = event_rx.try_recv().ok();
+                                }
+                            }
+                            other => json = Some(other),
+                        }
+                    }
+                    if !batch.is_empty() && !send_frame(&mut ws, Message::Binary(batch.into())).await {
+                        break;
+                    }
+                    match json {
+                        None => continue,
+                        Some(AgentClientEvent::Message(payload)) => GatewayMessage::Agent { payload },
+                        Some(AgentClientEvent::Diagnostic(message)) => GatewayMessage::Diagnostic {
+                            payload: ConnectionMessage { message },
+                        },
+                        Some(AgentClientEvent::Disconnected(message)) => GatewayMessage::Disconnected {
+                            payload: ConnectionMessage { message },
+                        },
+                    }
+                }
                 None => break,
             },
             reply = reply_rx.recv() => match reply {
@@ -373,12 +496,37 @@ async fn handle_connection(mut ws: WebSocket) {
                 continue;
             },
         };
-        let disconnected = matches!(message, GatewayMessage::Disconnected { .. });
-        if !send(&mut ws, message).await || disconnected {
+        let disconnected = matches!(outbound, GatewayMessage::Disconnected { .. });
+        if !send(&mut ws, outbound).await || disconnected {
             break;
         }
     }
     worker.abort();
+}
+
+struct BrowserRequest {
+    id: u64,
+    request: RequestBody,
+    notify: bool,
+}
+
+/// Binary upstream frame: `u32 LE request id` + `u8 mode` (0 notify,
+/// 1 request) + a `ui_frames` request body.
+fn decode_binary_request(bytes: &[u8]) -> Result<BrowserRequest, String> {
+    if bytes.len() < 5 {
+        return Err("truncated binary request".into());
+    }
+    let id = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+    let notify = match bytes[4] {
+        0 => true,
+        1 => false,
+        other => return Err(format!("unknown binary request mode {other}")),
+    };
+    Ok(BrowserRequest {
+        id,
+        request: ui_frames::decode_request(&bytes[5..])?,
+        notify,
+    })
 }
 
 async fn send(ws: &mut WebSocket, message: GatewayMessage) -> bool {

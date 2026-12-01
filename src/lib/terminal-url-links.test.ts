@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { Terminal } from "@xterm/xterm";
 import {
+  MAX_LINK_GROUP_ROWS,
   computeTerminalUrlLinks,
   computeUrlLinks,
   isContinuation,
@@ -80,6 +81,19 @@ describe("computeTerminalUrlLinks buffer bounds", () => {
       }
       expect(term.buffer.active.getLine).not.toHaveBeenCalled();
     });
+  });
+
+  it("bounds the rows read per hover in a long run of full-width output", async () => {
+    await withTerminal(
+      "x".repeat(20 * 1000),
+      (term) => {
+        const getLine = vi.mocked(term.buffer.active.getLine);
+        getLine.mockClear();
+        expect(computeTerminalUrlLinks(term, 500)).toEqual([]);
+        expect(getLine.mock.calls.length).toBeLessThanOrEqual(4 * MAX_LINK_GROUP_ROWS + 4);
+      },
+      2000
+    );
   });
 
   it("keeps real xterm cell coordinates for URLs following wide characters", async () => {

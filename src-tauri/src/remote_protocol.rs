@@ -19,6 +19,11 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_CHECKPOINT_CHUNK_BYTES: usize = 256 * 1024;
 
+/// Clients advertising this receive pane title/status as coalesced
+/// `PaneRuntimeChanged` events. Older clients instead receive the decorated
+/// document again under its unchanged revision, which they already accept.
+pub const CAP_PANE_RUNTIME: &str = "pane_runtime_v1";
+
 #[derive(Debug)]
 pub enum ProtocolError {
     Io(io::Error),
@@ -52,18 +57,25 @@ impl From<io::Error> for ProtocolError {
 
 /// Encode one CBOR value preceded by a big-endian u32 byte length.
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<(), ProtocolError> {
-    let mut payload = Vec::new();
-    ciborium::ser::into_writer(value, &mut payload)
+    writer.write_all(&encode_frame(value)?)?;
+    Ok(())
+}
+
+/// Encode the length header and CBOR payload into one buffer so each frame is
+/// a single write on the socket or SSH pipe.
+fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtocolError> {
+    let mut frame = vec![0u8; 4];
+    ciborium::ser::into_writer(value, &mut frame)
         .map_err(|e| ProtocolError::Encode(e.to_string()))?;
-    if payload.len() > MAX_FRAME_BYTES {
+    let len = frame.len() - 4;
+    if len > MAX_FRAME_BYTES {
         return Err(ProtocolError::FrameTooLarge {
-            actual: payload.len(),
+            actual: len,
             max: MAX_FRAME_BYTES,
         });
     }
-    writer.write_all(&(payload.len() as u32).to_be_bytes())?;
-    writer.write_all(&payload)?;
-    Ok(())
+    frame[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    Ok(frame)
 }
 
 /// Decode one length-prefixed CBOR value. A clean EOF before a new header is
@@ -103,19 +115,7 @@ pub async fn write_frame_async<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     value: &T,
 ) -> Result<(), ProtocolError> {
-    let mut payload = Vec::new();
-    ciborium::ser::into_writer(value, &mut payload)
-        .map_err(|e| ProtocolError::Encode(e.to_string()))?;
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(ProtocolError::FrameTooLarge {
-            actual: payload.len(),
-            max: MAX_FRAME_BYTES,
-        });
-    }
-    writer
-        .write_all(&(payload.len() as u32).to_be_bytes())
-        .await?;
-    writer.write_all(&payload).await?;
+    writer.write_all(&encode_frame(value)?).await?;
     writer.flush().await?;
     Ok(())
 }
@@ -472,6 +472,13 @@ pub struct RemoteGitStatus {
     pub files: Vec<RemoteGitFile>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PaneRuntimeUpdate {
+    pub pane_id: String,
+    pub title: Option<String>,
+    pub status: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum EventBody {
@@ -480,6 +487,12 @@ pub enum EventBody {
     },
     WorkspaceRemoved {
         workspace_id: String,
+    },
+    /// Coalesced pane title/status changes. These are runtime observations,
+    /// not document edits, so they never advance the workspace revision.
+    PaneRuntimeChanged {
+        workspace_id: String,
+        panes: Vec<PaneRuntimeUpdate>,
     },
     ReplayBegin {
         session_id: String,

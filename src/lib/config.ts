@@ -92,6 +92,28 @@ export interface YterminalConfig {
 
 export const CONFIG_VERSION = 2;
 
+type TerminalFlag = Exclude<keyof YterminalConfig["terminal"], "defaultCwd">;
+
+/**
+ * Boolean terminal settings stored under `terminal.<key>` with the same name
+ * in the settings store. Adding one is a store field, its default, an entry
+ * here and its UI control; serialization, validation, loading and saving all
+ * derive from this list.
+ */
+const TERMINAL_FLAGS: ReadonlyArray<{ key: TerminalFlag; fallback: boolean }> = [
+  { key: "requireModifierForLinks", fallback: DEFAULT_REQUIRE_MODIFIER_FOR_LINKS },
+  { key: "copyOnSelect", fallback: DEFAULT_COPY_ON_SELECT },
+  { key: "autoTabTitle", fallback: DEFAULT_AUTO_TAB_TITLE },
+  { key: "takeControlOnEnter", fallback: DEFAULT_TAKE_CONTROL_ON_ENTER },
+  { key: "agentStatusHooks", fallback: DEFAULT_AGENT_STATUS_HOOKS },
+];
+
+function terminalFlags(read: (flag: (typeof TERMINAL_FLAGS)[number]) => boolean) {
+  return Object.fromEntries(
+    TERMINAL_FLAGS.map((flag) => [flag.key, read(flag)])
+  ) as Record<TerminalFlag, boolean>;
+}
+
 /** Build a config object from the current in-memory settings. */
 export function configFromStore(): YterminalConfig {
   const s = useSettingsStore.getState();
@@ -112,11 +134,7 @@ export function configFromStore(): YterminalConfig {
         mode: s.defaultCwdMode,
         fixedPath: s.defaultCwdFixed,
       },
-      requireModifierForLinks: s.requireModifierForLinks,
-      copyOnSelect: s.copyOnSelect,
-      autoTabTitle: s.autoTabTitle,
-      takeControlOnEnter: s.takeControlOnEnter,
-      agentStatusHooks: s.agentStatusHooks,
+      ...terminalFlags(({ key }) => s[key]),
     },
     updates: {
       autoDownload: s.autoDownloadUpdates,
@@ -230,20 +248,7 @@ export function parseConfig(text: string): YterminalConfig | null {
         mode: validCwdMode(dc.mode),
         fixedPath: validFixedPath(dc.fixedPath),
       },
-      requireModifierForLinks: validBool(
-        tm.requireModifierForLinks,
-        DEFAULT_REQUIRE_MODIFIER_FOR_LINKS
-      ),
-      copyOnSelect: validBool(tm.copyOnSelect, DEFAULT_COPY_ON_SELECT),
-      autoTabTitle: validBool(tm.autoTabTitle, DEFAULT_AUTO_TAB_TITLE),
-      takeControlOnEnter: validBool(
-        tm.takeControlOnEnter,
-        DEFAULT_TAKE_CONTROL_ON_ENTER
-      ),
-      agentStatusHooks: validBool(
-        tm.agentStatusHooks,
-        DEFAULT_AGENT_STATUS_HOOKS
-      ),
+      ...terminalFlags(({ key, fallback }) => validBool(tm[key], fallback)),
     },
     updates: {
       autoDownload: validBool(
@@ -280,19 +285,11 @@ export function applyConfigToStore(cfg: YterminalConfig) {
   const { mode, fixedPath } = cfg.terminal.defaultCwd;
   if (mode !== s.defaultCwdMode) s.setDefaultCwdMode(mode);
   if (fixedPath !== s.defaultCwdFixed) s.setDefaultCwdFixed(fixedPath);
-  const { requireModifierForLinks } = cfg.terminal;
-  if (requireModifierForLinks !== s.requireModifierForLinks)
-    s.setRequireModifierForLinks(requireModifierForLinks);
-  const { copyOnSelect } = cfg.terminal;
-  if (copyOnSelect !== s.copyOnSelect) s.setCopyOnSelect(copyOnSelect);
-  const { autoTabTitle } = cfg.terminal;
-  if (autoTabTitle !== s.autoTabTitle) s.setAutoTabTitle(autoTabTitle);
-  const { takeControlOnEnter } = cfg.terminal;
-  if (takeControlOnEnter !== s.takeControlOnEnter)
-    s.setTakeControlOnEnter(takeControlOnEnter);
-  const { agentStatusHooks } = cfg.terminal;
-  if (agentStatusHooks !== s.agentStatusHooks)
-    s.setAgentStatusHooks(agentStatusHooks);
+  const flags: Partial<Record<TerminalFlag, boolean>> = {};
+  for (const { key } of TERMINAL_FLAGS) {
+    if (cfg.terminal[key] !== s[key]) flags[key] = cfg.terminal[key];
+  }
+  if (Object.keys(flags).length > 0) useSettingsStore.setState(flags);
   const { autoDownload, githubMirror, httpProxy } = cfg.updates;
   if (autoDownload !== s.autoDownloadUpdates)
     s.setAutoDownloadUpdates(autoDownload);
@@ -309,10 +306,17 @@ export async function configFilePath(): Promise<string> {
   }
 }
 
+function serializeConfig(): string {
+  return JSON.stringify(configFromStore(), null, 2) + "\n";
+}
+
+/** The file contents as last read or written, to skip echo writes. */
+let lastDiskConfig: string | undefined;
+
 /**
  * Load config from disk and apply it to the store. If the file is missing or
  * empty, seed it from the current store so the user has something to edit.
- * Returns true if a valid file was loaded and applied.
+ * Returns true only when the file actually changed a setting.
  */
 export async function loadConfigFromDisk(): Promise<boolean> {
   if (isWeb) return false;
@@ -329,17 +333,45 @@ export async function loadConfigFromDisk(): Promise<boolean> {
   }
   const cfg = parseConfig(text);
   if (!cfg) return false;
+  const before = serializeConfig();
   applyConfigToStore(cfg);
-  return true;
+  const after = serializeConfig();
+  lastDiskConfig = after;
+  return before !== after;
 }
 
 /** Serialize the current store to the JSON file on disk. */
 export async function saveConfigToDisk(): Promise<void> {
   if (isWeb) return;
-  const json = JSON.stringify(configFromStore(), null, 2) + "\n";
+  const json = serializeConfig();
+  lastDiskConfig = json;
   try {
     await invoke("write_config", { contents: json });
   } catch {
     /* non-fatal: persistence to localStorage still works */
   }
+}
+
+const CONFIG_SAVE_DELAY_MS = 400;
+
+/**
+ * Keep the JSON file in step with the settings store from now on, whichever
+ * UI changed a value. Writes are debounced (a color picker emits a stream of
+ * values) and skipped when the serialized config is unchanged.
+ */
+export function startConfigAutoSave(): () => void {
+  if (isWeb) return () => {};
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const unsubscribe = useSettingsStore.subscribe(() => {
+    if (serializeConfig() === lastDiskConfig) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (serializeConfig() !== lastDiskConfig) void saveConfigToDisk();
+    }, CONFIG_SAVE_DELAY_MS);
+  });
+  return () => {
+    if (timer) clearTimeout(timer);
+    unsubscribe();
+  };
 }

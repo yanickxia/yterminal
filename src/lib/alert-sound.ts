@@ -100,8 +100,3 @@ function scheduleChime(ac: AudioContext, vol: number): void {
     /* WebAudio scheduling failed — ignore */
   }
 }
-
-/** Test seam: reset the throttle so tests don't depend on wall-clock timing. */
-export function __resetAlertThrottleForTests(): void {
-  lastPlayed = 0;
-}

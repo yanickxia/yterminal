@@ -94,6 +94,7 @@ describe("workspace optimistic projection", () => {
       replaceHost: () => {},
       upsert: (_hostId, workspace) => upserts.push(workspace),
       remove: () => {},
+      runtime: () => {},
     });
     await startWorkspaceSync([]);
 
@@ -130,6 +131,7 @@ describe("workspace optimistic projection", () => {
       replaceHost: () => {},
       upsert: () => {},
       remove: () => {},
+      runtime: () => {},
     });
     await startWorkspaceSync([]);
 

@@ -12,13 +12,19 @@ import {
   type WorkspaceDocument,
   type WorkspaceOperation,
 } from "./workspace-protocol";
-import type { Workspace } from "./types";
+import type { PaneTree, Workspace } from "./types";
+import type { PaneRuntimeChange } from "../stores/pane-runtime-store";
 
 interface ProjectionSink {
   replaceHost(hostId: string, workspaces: WorkspaceDocument[]): void;
   upsert(hostId: string, workspace: WorkspaceDocument): void;
   remove(hostId: string, workspaceId: string): void;
+  /** Live pane titles/statuses; applied immediately, never deferred. */
+  runtime(changes: PaneRuntimeChange[]): void;
 }
+
+/** Attempts for an operation whose base revision keeps losing a race. */
+const MAX_OPERATION_ATTEMPTS = 4;
 
 let sink: ProjectionSink | undefined;
 const LOCAL_HOST_ID = "local";
@@ -33,9 +39,10 @@ let startPromise: Promise<void> | undefined;
 const revisions = new Map<string, number>();
 const documents = new Map<string, WorkspaceDocument>();
 const queues = new Map<string, Promise<void>>();
-// Agent-side runtime updates (OSC cwd/title/status) may arrive while a local
+// Agent-side updates (OSC cwd, process observations) may arrive while a local
 // structural operation is still optimistic. Remember the newest document,
 // but do not project its pre-operation tree until that workspace queue drains.
+// Runtime titles/statuses bypass this: they never change the tree.
 const deferredProjectionHosts = new Map<string, string>();
 let localReconnectTimer: ReturnType<typeof setTimeout> | undefined;
 let localReconnectAttempt = 0;
@@ -137,38 +144,13 @@ export function queueWorkspaceOperation(
   if (!startPromise) return;
   enqueue(workspaceId, async () => {
     const hostId = owners.get(workspaceId) ?? LOCAL_HOST_ID;
-    try {
-      const connection = await requireHost(hostId);
-      let revision = revisions.get(revisionKey(hostId, workspaceId));
-      if (revision === undefined)
-        revision = await refreshWorkspace(hostId, connection, workspaceId);
-      const leaseEpoch = await connection.ensureControl(
-        workspaceId,
-        hostId === LOCAL_HOST_ID
-      );
-      const response = await connection.request({
-        method: "apply_workspace_op",
-        params: {
-          workspace_id: workspaceId,
-          base_revision: revision,
-          lease_epoch: leaseEpoch,
-          operation,
-        },
-      });
-      acceptWorkspaceResponse(hostId, response);
-    } catch (error) {
-      if (
-        !(error instanceof HostRequestError) ||
-        error.code !== "workspace_revision_conflict"
-      ) {
-        rollbackWorkspace(hostId, workspaceId);
-        throw error;
-      }
-      // A remote/controller event won the race. Refresh the authoritative
-      // document and retry this typed operation exactly once.
+    let refresh = !revisions.has(revisionKey(hostId, workspaceId));
+    for (let attempt = 1; ; attempt++) {
       try {
         const connection = await requireHost(hostId);
-        const revision = await refreshWorkspace(hostId, connection, workspaceId);
+        const revision = refresh
+          ? await refreshWorkspace(hostId, connection, workspaceId)
+          : revisions.get(revisionKey(hostId, workspaceId))!;
         const leaseEpoch = await connection.ensureControl(
           workspaceId,
           hostId === LOCAL_HOST_ID
@@ -183,9 +165,19 @@ export function queueWorkspaceOperation(
           },
         });
         acceptWorkspaceResponse(hostId, response);
-      } catch (retryError) {
-        rollbackWorkspace(hostId, workspaceId);
-        throw retryError;
+        return;
+      } catch (error) {
+        const conflict =
+          error instanceof HostRequestError &&
+          error.code === "workspace_revision_conflict";
+        if (!conflict || attempt >= MAX_OPERATION_ATTEMPTS) {
+          rollbackWorkspace(hostId, workspaceId);
+          throw error;
+        }
+        // Another client's edit won the race. Refresh the authoritative
+        // document and retry, backing off so a busy remote link settles.
+        refresh = true;
+        await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
       }
     }
   });
@@ -396,14 +388,18 @@ export function subscribeHostTransport(
   };
 }
 
-export async function takeWorkspaceControl(workspaceId: string): Promise<number> {
-  const hostId = owners.get(workspaceId) ?? LOCAL_HOST_ID;
-  const connection = await requireHost(hostId);
-  return connection.ensureControl(workspaceId, true);
-}
-
 function subscribeHost(hostId: string, connection: HostTransport): void {
   connection.subscribeWorkspaces((event) => {
+    if (event.event === "pane_runtime_changed") {
+      sink?.runtime(
+        event.data.panes.map((pane) => ({
+          paneId: pane.pane_id,
+          title: pane.title,
+          status: pane.status,
+        }))
+      );
+      return;
+    }
     if (event.event === "workspace_changed") {
       if (!remember(hostId, event.data.workspace)) return;
       if (queues.has(event.data.workspace.id)) {
@@ -486,7 +482,25 @@ function remember(hostId: string, workspace: WorkspaceDocument): boolean {
   owners.set(workspace.id, hostId);
   revisions.set(key, workspace.revision);
   documents.set(key, workspace);
+  // Documents carry the owner's current runtime fields (older owners only
+  // deliver them this way). Apply them now, in arrival order, even when the
+  // structural projection is deferred behind optimistic operations.
+  const changes: PaneRuntimeChange[] = [];
+  for (const tab of workspace.tabs) collectRuntime(tab.root, changes);
+  if (changes.length > 0) sink?.runtime(changes);
   return true;
+}
+
+function collectRuntime(tree: PaneTree, out: PaneRuntimeChange[]): void {
+  if (tree.type === "leaf") {
+    out.push({
+      paneId: tree.id,
+      title: tree.runtimeTitle ?? null,
+      status: tree.runtimeStatus ?? null,
+    });
+    return;
+  }
+  for (const child of tree.children) collectRuntime(child, out);
 }
 
 function projectOrDefer(hostId: string, workspace: WorkspaceDocument): void {

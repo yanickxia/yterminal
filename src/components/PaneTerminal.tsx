@@ -1,9 +1,7 @@
-import { useEffect, useRef, useState } from "react";
-import type { PaneLeaf } from "../lib/types";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   attachSession,
   detachSession,
-  fitSession,
   onSessionExit,
   offSessionExit,
   onSessionControl,
@@ -13,6 +11,7 @@ import {
   hasSelection,
   shouldIgnoreContextMenu,
 } from "../lib/terminal-manager";
+import { fitSession } from "../lib/terminal-session";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { useSettingsStore } from "../stores/settings-store";
 
@@ -21,15 +20,17 @@ import { useSettingsStore } from "../stores/settings-store";
  * pane id. Unlike the old single-terminal view, many of these are mounted at
  * once (one per visible pane).
  */
-export function PaneTerminal({
-  pane,
+export const PaneTerminal = memo(function PaneTerminal({
+  paneId,
+  cwd,
   active,
-  onFocus,
+  onFocusPane,
   onExit,
 }: {
-  pane: PaneLeaf;
+  paneId: string;
+  cwd: string;
   active: boolean;
-  onFocus: () => void;
+  onFocusPane: (paneId: string) => void;
   onExit: (paneId: string) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -40,16 +41,16 @@ export function PaneTerminal({
   // with the user's wheel events and made scroll jump around mid-browse.
   const onExitRef = useRef(onExit);
   onExitRef.current = onExit;
-  // Mirror pane.cwd through a ref. Pane.cwd changes (the 15s snapshot tick,
-  // OSC 7 updates) must NOT trigger the effect below — that would tear down a
+  // Mirror cwd through a ref. cwd changes (OSC 7 updates) must NOT trigger
+  // the effect below — that would tear down a
   // live shell. But when the same PaneTerminal instance is reused for a
   // different pane (React reconciliation: activeTab switch, no `key`), the
-  // effect re-runs with the new pane.id and needs the *new* pane's cwd to
+  // effect re-runs with the new paneId and needs the *new* pane's cwd to
   // spawn its shell in the right place. Refreshing the ref on every render
-  // gives us both: the effect deps stay `[pane.id]` (no spurious re-runs) but
+  // gives us both: the effect deps stay `[paneId]` (no spurious re-runs) but
   // we read the latest cwd when the effect actually fires.
-  const cwdRef = useRef(pane.cwd);
-  cwdRef.current = pane.cwd;
+  const cwdRef = useRef(cwd);
+  cwdRef.current = cwd;
 
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [readOnly, setReadOnly] = useState(false);
@@ -59,15 +60,15 @@ export function PaneTerminal({
     const container = containerRef.current;
     if (!container) return;
     // close this pane when its shell process exits (e.g. user types `exit`)
-    onSessionExit(pane.id, (id) => onExitRef.current(id));
-    onSessionControl(pane.id, setReadOnly);
-    attachSession(pane.id, container, cwdRef.current);
+    onSessionExit(paneId, (id) => onExitRef.current(id));
+    onSessionControl(paneId, setReadOnly);
+    attachSession(paneId, container, cwdRef.current);
     return () => {
-      offSessionExit(pane.id);
-      offSessionControl(pane.id);
-      detachSession(pane.id);
+      offSessionExit(paneId);
+      offSessionControl(paneId);
+      detachSession(paneId);
     };
-  }, [pane.id]);
+  }, [paneId]);
 
   // Refit only when the container is actually resized, not on every React
   // render. Re-fitting on every render fires spurious PTY resizes (SIGWINCH),
@@ -80,25 +81,25 @@ export function PaneTerminal({
     let raf = 0;
     const ro = new ResizeObserver(() => {
       cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(() => fitSession(pane.id));
+      raf = requestAnimationFrame(() => fitSession(paneId));
     });
     ro.observe(container);
     return () => {
       cancelAnimationFrame(raf);
       ro.disconnect();
     };
-  }, [pane.id]);
+  }, [paneId]);
 
   return (
     <div
       className={"pane-leaf" + (active ? " active" : "")}
-      onMouseDown={onFocus}
+      onMouseDown={() => onFocusPane(paneId)}
       onContextMenu={(e) => {
         e.preventDefault();
         // Suppress the spurious contextmenu macOS WKWebView fires alongside a
         // Ctrl-modified Enter (Ctrl is the platform secondary-click modifier);
         // otherwise Ctrl+Enter would pop this menu on every keypress.
-        if (shouldIgnoreContextMenu(pane.id)) return;
+        if (shouldIgnoreContextMenu(paneId)) return;
         setMenu({ x: e.clientX, y: e.clientY });
       }}
     >
@@ -119,16 +120,16 @@ export function PaneTerminal({
             [
               {
                 label: "Copy",
-                disabled: !hasSelection(pane.id),
+                disabled: !hasSelection(paneId),
                 onClick: () => {
-                  void copySelection(pane.id);
+                  void copySelection(paneId);
                 },
               },
               {
                 label: "Paste",
                 disabled: readOnly,
                 onClick: () => {
-                  void pasteInto(pane.id);
+                  void pasteInto(paneId);
                 },
               },
             ] satisfies MenuItem[]
@@ -137,4 +138,4 @@ export function PaneTerminal({
       )}
     </div>
   );
-}
+});

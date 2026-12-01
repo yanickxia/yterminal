@@ -86,7 +86,7 @@ fn probe_asset(output: &str) -> Result<Option<String>, String> {
 }
 
 async fn download_archive(name: &str, options: &InstallOptions) -> Result<Vec<u8>, String> {
-    let client = crate::updater_http_client(options.http_proxy.as_deref())
+    let client = crate::updater::updater_http_client(options.http_proxy.as_deref())
         .map_err(|_| "Could not configure the update HTTP proxy".to_string())?;
     let tag = format!("v{VERSION}");
     let metadata_url = format!("https://api.github.com/repos/{REPOSITORY}/releases/tags/{tag}");
@@ -116,7 +116,7 @@ async fn download_archive(name: &str, options: &InstallOptions) -> Result<Vec<u8
     }
     let url = format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{name}");
     // Validate bytes against GitHub's digest even when using a download mirror.
-    if let Ok(mirror) = crate::github_mirror_url(&url, options.github_mirror.as_deref()) {
+    if let Ok(mirror) = crate::updater::github_mirror_url(&url, options.github_mirror.as_deref()) {
         if mirror != url {
             if let Ok(bytes) = verified_download(&client, &mirror, asset.size, &digest).await {
                 return Ok(bytes);

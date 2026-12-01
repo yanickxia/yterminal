@@ -151,6 +151,8 @@ export function classifyFilePath(path: string): LinkTarget {
   return { kind: "os-open", path };
 }
 
+const LINE_COL_SUFFIX = /(:\d+)+:?$/;
+
 /**
  * Resolve a (possibly relative or ~-prefixed) path against the pane's cwd and
  * home directory into an absolute path. Pure string math — does not touch the
@@ -162,8 +164,8 @@ export function resolvePath(
   home?: string
 ): string {
   let p = raw.trim();
-  // strip a trailing colon+line-number like "file.ts:42" or "file.ts:42:9"
-  p = p.replace(/(:\d+)+$/, "");
+  // strip a trailing colon+line-number like "file.ts:42" or "file.ts:42:9:"
+  p = p.replace(LINE_COL_SUFFIX, "");
   if (!p) return raw;
   // ~ or ~/...
   if (home && (p === "~" || p.startsWith("~/"))) {
@@ -203,7 +205,7 @@ function normalizeSegments(path: string, sep: string): string {
  * so we don't stat junk for every click.
  */
 export function looksLikePath(token: string): boolean {
-  const t = token.trim().replace(/(:\d+)+$/, "");
+  const t = token.trim().replace(LINE_COL_SUFFIX, "");
   if (!t || /\s/.test(t)) return false;
   if (isWebUrl(t)) return false;
   // must contain a path separator, a dot-extension, or be a known bare name.
@@ -258,13 +260,12 @@ export function findPathSpans(line: string): PathSpan[] {
       core = core.slice(1);
       lead++;
     }
+    // A `:line[:col]` suffix ends in a digit, so it survives this; the colon
+    // compilers print after it (`src/x.ts:42:9: error`) does not.
     while (
       core.length &&
       TRAIL_PUNCT.includes(core[core.length - 1])
     ) {
-      // keep a `:digits` suffix (line/col) — only strip trailing punctuation
-      // that isn't part of a :line:col reference.
-      if (core[core.length - 1] === ":" && /:\d/.test(core)) break;
       core = core.slice(0, -1);
     }
     if (!core) continue;

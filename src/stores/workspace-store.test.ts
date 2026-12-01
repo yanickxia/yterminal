@@ -26,7 +26,7 @@ const memStore = vi.hoisted(() => {
   return data;
 });
 
-import { insertAtAnchor, useWorkspaceStore } from "./workspace-store";
+import { flushWorkspacePersistence, insertAtAnchor, useWorkspaceStore } from "./workspace-store";
 import { collectLeaves } from "../lib/pane-tree";
 import type { PaneLeaf, PaneTree } from "../lib/types";
 import { toSharedTab } from "../lib/workspace-protocol";
@@ -294,6 +294,7 @@ describe("agent workspace projection", () => {
     expect(collectLeaves(tab().root).map((leaf) => leaf.agentName)).toEqual(["修复登录", undefined]);
     expect(collectLeaves(toSharedTab(tab()).root).every((leaf) => !("agentName" in leaf))).toBe(true);
 
+    flushWorkspacePersistence();
     const persisted = memStore.get("yterminal-workspaces")!;
     useWorkspaceStore.setState({ workspaces: [] });
     memStore.set("yterminal-workspaces", persisted);
@@ -303,7 +304,9 @@ describe("agent workspace projection", () => {
     const replacement = { ...pane("first"), runtimeTitle: "New automatic title" };
     project(3, { ...replacement, agent: undefined });
     project(4, { ...replacement, agent: { ...replacement.agent!, instanceId: "new" } });
-    expect(tab().name).toBe("New automatic title");
+    // Runtime titles feed pane-runtime-store; the stored name stays shared.
+    expect(tab().name).toBe("Automatic");
+    expect(collectLeaves(tab().root)[0].runtimeTitle).toBeUndefined();
     expect(collectLeaves(tab().root)[0].agentName).toBe("修复登录");
 
     store.setPaneAgentName(workspaceId, tabId, "first", "  ");
@@ -407,9 +410,10 @@ describe("agent workspace projection", () => {
     const leaf = useWorkspaceStore.getState().workspaces[0].tabs[0].root;
     expect(leaf.type).toBe("leaf");
     if (leaf.type !== "leaf") throw new Error("expected leaf");
-    expect(leaf.runtimeStatus).toBe("working");
+    expect(leaf.runtimeStatus).toBeUndefined();
+    expect(leaf.runtimeTitle).toBeUndefined();
     expect(useWorkspaceStore.getState().workspaces[0].tabs[0].name).toBe(
-      "remote build"
+      "claude"
     );
     expect(leaf.agent?.env).toEqual({ ANTHROPIC_AUTH_TOKEN: "private" });
   });
@@ -524,5 +528,58 @@ describe("agent workspace projection", () => {
     });
     root = useWorkspaceStore.getState().workspaces[0].tabs[0].root;
     expect(root.type === "split" ? root.sizes : []).toEqual([34, 33, 33]);
+  });
+});
+
+describe("projection structural sharing", () => {
+  const leaf = (id: string, cwd = "/w"): PaneLeaf => ({ type: "leaf", id, cwd });
+  const document = (revision: number, secondCwd = "/w") => ({
+    id: "shared-w",
+    revision,
+    name: "Shared",
+    tabs: [
+      { id: "t1", name: "one", cwd: "/w", root: leaf("p1") },
+      { id: "t2", name: "two", cwd: "/w", root: leaf("p2", secondCwd) },
+      { id: "t3", name: "three", cwd: "/w", root: leaf("p3") },
+    ],
+  });
+  const workspace = () =>
+    useWorkspaceStore.getState().workspaces.find((item) => item.id === "shared-w")!;
+
+  beforeEach(() => {
+    useWorkspaceStore.setState({ workspaces: [], activeWorkspaceId: null });
+  });
+
+  it("keeps unchanged objects and skips no-op projections", () => {
+    const store = useWorkspaceStore.getState();
+    store.applyAgentWorkspace("local", document(1));
+    const before = useWorkspaceStore.getState().workspaces;
+    store.applyAgentWorkspace("local", document(2));
+    expect(useWorkspaceStore.getState().workspaces).toBe(before);
+
+    store.applyAgentWorkspace("local", document(3, "/elsewhere"));
+    const after = workspace();
+    expect(after.tabs[0]).toBe(before[0].tabs[0]);
+    expect(after.tabs[2]).toBe(before[0].tabs[2]);
+    expect(after.tabs[1]).not.toBe(before[0].tabs[1]);
+  });
+
+  it("keeps pinned tabs first and translates reorders to the shared order", () => {
+    const store = useWorkspaceStore.getState();
+    store.applyAgentWorkspace("local", document(1));
+    store.toggleTabPin("shared-w", "t3");
+    store.applyAgentWorkspace("local", document(2, "/changed"));
+    expect(workspace().tabs.map((tab) => tab.id)).toEqual(["t3", "t1", "t2"]);
+    expect(workspace().tabs[0].pinned).toBe(true);
+  });
+
+  it("does not touch the store for unchanged focus", () => {
+    const store = useWorkspaceStore.getState();
+    store.applyAgentWorkspace("local", document(1));
+    const before = useWorkspaceStore.getState().workspaces;
+    store.setActiveTab("shared-w", workspace().activeTabId!);
+    store.setActivePane("shared-w", "t1", "p1");
+    store.updatePaneCwd("shared-w", "t1", "p1", "/w", { sync: false });
+    expect(useWorkspaceStore.getState().workspaces).toBe(before);
   });
 });

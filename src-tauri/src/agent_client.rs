@@ -5,7 +5,8 @@
 use crate::agent::paths;
 use crate::remote_protocol::{
     read_frame_async, write_frame_async, AgentHello, ClientHello, EventBody, RemoteError,
-    RequestBody, RequestFrame, ResponseBody, WireMessage, PROTOCOL_MAX, PROTOCOL_MIN,
+    RequestBody, RequestFrame, ResponseBody, WireMessage, CAP_PANE_RUNTIME, PROTOCOL_MAX,
+    PROTOCOL_MIN,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,7 +14,6 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use uuid::Uuid;
@@ -42,7 +42,7 @@ impl AgentClient {
         client_name: impl Into<String>,
         events: mpsc::Sender<AgentClientEvent>,
     ) -> Result<Self, String> {
-        let stream = UnixStream::connect(paths::socket_path())
+        let stream = paths::connect_default()
             .await
             .map_err(|e| format!("connect local yterminal-agent: {e}"))?;
         let (reader, writer) = stream.into_split();
@@ -54,9 +54,7 @@ impl AgentClient {
         client_name: impl Into<String>,
         events: mpsc::Sender<AgentClientEvent>,
     ) -> Result<Self, String> {
-        let stream = UnixStream::connect(&path)
-            .await
-            .map_err(|e| format!("connect local agent {}: {e}", path.display()))?;
+        let stream = paths::connect_private(&path).await?;
         let (reader, writer) = stream.into_split();
         Self::connect_parts(reader, writer, client_name.into(), events).await
     }
@@ -154,6 +152,7 @@ impl AgentClient {
                     "journal_v1".into(),
                     "checkpoint_v1".into(),
                     "control_lease_v1".into(),
+                    CAP_PANE_RUNTIME.into(),
                 ],
             }),
         )
@@ -236,6 +235,17 @@ impl AgentClient {
     }
 
     pub async fn request(&self, body: RequestBody) -> Result<ResponseBody, RemoteError> {
+        self.start_request(body).await?.await
+    }
+
+    /// Queue a request in connection order and return a future for its
+    /// response. Callers that pipeline requests (the Web gateway) keep the
+    /// agent-side ordering without waiting for each response in turn.
+    pub async fn start_request(
+        &self,
+        body: RequestBody,
+    ) -> Result<impl std::future::Future<Output = Result<ResponseBody, RemoteError>>, RemoteError>
+    {
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let (reply, wait) = oneshot::channel();
         self.pending.lock().await.insert(request_id, reply);
@@ -251,8 +261,11 @@ impl AgentClient {
                 "agent writer stopped",
             ));
         }
-        wait.await
-            .map_err(|_| RemoteError::retryable("disconnected", "agent response channel closed"))?
+        Ok(async move {
+            wait.await.map_err(|_| {
+                RemoteError::retryable("disconnected", "agent response channel closed")
+            })?
+        })
     }
 
     /// Queue latency-sensitive PTY input without waiting for its ACK. The
