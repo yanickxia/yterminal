@@ -92,7 +92,7 @@ async fn ssh_stdio_bridge_reattaches_the_same_live_session() {
     std::env::set_var("XDG_RUNTIME_DIR", &runtime);
 
     let (events, mut event_rx) = mpsc::channel(512);
-    let (client, mut child) = AgentClient::connect_ssh("fake-host", "integration", events)
+    let (client, mut child) = AgentClient::connect_ssh("fake-host", &[], "integration", events)
         .await
         .unwrap();
     assert_eq!(
@@ -163,7 +163,7 @@ async fn ssh_stdio_bridge_reattaches_the_same_live_session() {
     // epoch, the daemon rejects destructive requests from the wrong client.
     let (watcher_events, mut watcher_event_rx) = mpsc::channel(512);
     let (watcher, mut watcher_child) =
-        AgentClient::connect_ssh("fake-host", "watcher", watcher_events)
+        AgentClient::connect_ssh("fake-host", &[], "watcher", watcher_events)
             .await
             .unwrap();
     let current_revision = match client
@@ -220,7 +220,7 @@ async fn ssh_stdio_bridge_reattaches_the_same_live_session() {
 
     let (events, mut reconnect_events) = mpsc::channel(512);
     let (reconnected, mut second_child) =
-        AgentClient::connect_ssh("fake-host", "reconnected", events)
+        AgentClient::connect_ssh("fake-host", &[], "reconnected", events)
             .await
             .unwrap();
     let listed = reconnected

@@ -280,7 +280,7 @@ export async function connectRemoteWorkspaceHost(
   hostId: string,
   name: string,
   sshTarget: string,
-  setup?: Pick<HostConnectOptions, "installAgent" | "onInstallProgress">
+  options?: Pick<HostConnectOptions, "localForwards" | "installAgent" | "onInstallProgress">
 ): Promise<HostTransport> {
   const existing = hosts.get(hostId);
   if (existing) return existing;
@@ -288,7 +288,7 @@ export async function connectRemoteWorkspaceHost(
     kind: "ssh",
     name,
     sshTarget,
-    ...setup,
+    ...options,
   });
   const duplicateHost = deviceHosts.get(connection.hello.deviceId);
   if (duplicateHost && duplicateHost !== hostId) {

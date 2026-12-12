@@ -122,6 +122,13 @@ On the client machine, open **Settings → Remote**, add an SSH target, and clic
 `ssh` command. Authentication, host-key verification, `ProxyJump`, agent forwarding
 and key selection remain entirely in `~/.ssh/config`/OpenSSH.
 
+In the host's **Local port forwarding** section, select **Add forward** for each
+service to expose on this computer. Entering only a local port of `8081` listens
+on `127.0.0.1:8081` and connects to `localhost:8081` from the remote host.
+You can specify a different local address, remote host, or remote port for any
+rule. **Connect / Test** applies the saved rules to the SSH connection, and
+disconnecting closes its listeners.
+
 When the remote Agent is missing, the client detects the host platform, downloads
 the matching yterminal release on this computer, verifies its GitHub SHA-256 digest,
 and uploads it to `~/.local/bin/yterminal-agent` over SSH. Linux x86-64, Linux ARM64,
