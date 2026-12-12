@@ -2,6 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { isWeb } from "./platform";
 import { connectWebHost } from "./web-host-connection";
 import { deliverBinaryEvents } from "./ui-frames";
+import type { SshLocalForward } from "../stores/host-store";
 import type { UpdaterNetworkOptions } from "./updater-native";
 import type {
   WorkspaceDocument,
@@ -279,6 +280,7 @@ export interface HostConnectOptions {
   kind: "local" | "ssh";
   name?: string;
   sshTarget?: string;
+  localForwards?: readonly SshLocalForward[];
   installAgent?: UpdaterNetworkOptions;
   onInstallProgress?: (message: string) => void;
 }
@@ -327,6 +329,7 @@ async function connectDesktopHost(
       kind: options.kind,
       name: options.name ?? "yterminal",
       sshTarget: options.sshTarget ?? null,
+      localForwards: options.localForwards,
       installAgent: options.installAgent,
     },
     onEvent: channel,

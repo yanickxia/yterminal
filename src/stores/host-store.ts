@@ -1,10 +1,18 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
+export interface SshLocalForward {
+  bindAddress: string;
+  localPort: string;
+  remoteHost: string;
+  remotePort: string;
+}
+
 export interface SshHostProfile {
   id: string;
   name: string;
   sshTarget: string;
+  localForwards?: (SshLocalForward & { id: string })[];
 }
 
 export type HostStatus = "offline" | "connecting" | "online" | "error";

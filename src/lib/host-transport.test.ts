@@ -77,12 +77,17 @@ describe("HostTransport control leases", () => {
     await transport.disconnect();
   });
 
-  it("passes setup options and displays SSH install progress before handshake", async () => {
+  it("passes local forwards and displays SSH install progress before handshake", async () => {
     const onInstallProgress = vi.fn();
     const installAgent = { githubMirror: "https://mirror.example/" };
+    const localForwards = [
+      { bindAddress: "", localPort: "8081", remoteHost: "", remotePort: "" },
+      { bindAddress: "::1", localPort: "9090", remoteHost: "intranet", remotePort: "80" },
+    ];
     const connecting = HostTransport.connect({
       kind: "ssh",
       sshTarget: "test-host",
+      localForwards,
       installAgent,
       onInstallProgress,
     });
@@ -92,7 +97,7 @@ describe("HostTransport control leases", () => {
     });
     expect(onInstallProgress).toHaveBeenCalledWith("Uploading");
     expect(mocks.invoke).toHaveBeenCalledWith("host_connect", expect.objectContaining({
-      options: expect.objectContaining({ sshTarget: "test-host", installAgent }),
+      options: expect.objectContaining({ sshTarget: "test-host", installAgent, localForwards }),
     }));
     await (await connecting).disconnect();
   });

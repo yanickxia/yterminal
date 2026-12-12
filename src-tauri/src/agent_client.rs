@@ -8,6 +8,7 @@ use crate::remote_protocol::{
     RequestBody, RequestFrame, ResponseBody, WireMessage, CAP_PANE_RUNTIME, PROTOCOL_MAX,
     PROTOCOL_MIN,
 };
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -27,6 +28,64 @@ pub enum AgentClientEvent {
     Message(EventBody),
     Diagnostic(String),
     Disconnected(String),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshLocalForward {
+    #[serde(default)]
+    pub bind_address: String,
+    pub local_port: String,
+    #[serde(default)]
+    pub remote_host: String,
+    #[serde(default)]
+    pub remote_port: String,
+}
+
+impl SshLocalForward {
+    fn argument(&self) -> Result<String, &'static str> {
+        let local_port = self.local_port.trim();
+        if local_port.is_empty() {
+            return Err("local port is required");
+        }
+        let remote_port = value_or(&self.remote_port, local_port);
+        for port in [local_port, remote_port] {
+            if port
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || ":/[]".contains(c))
+            {
+                return Err("enter a port number or service name");
+            }
+        }
+
+        let bind_address = forward_address(value_or(&self.bind_address, "127.0.0.1"))?;
+        let remote_host = forward_address(value_or(&self.remote_host, "localhost"))?;
+        Ok(format!(
+            "[{bind_address}]:{local_port}:[{remote_host}]:{remote_port}"
+        ))
+    }
+}
+
+fn value_or<'a>(value: &'a str, default: &'a str) -> &'a str {
+    match value.trim() {
+        "" => default,
+        value => value,
+    }
+}
+
+fn forward_address(address: &str) -> Result<&str, &'static str> {
+    let address = address
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(address);
+    if address.is_empty()
+        || address
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "[]/".contains(c))
+    {
+        return Err("enter a valid local address or remote host");
+    }
+    Ok(address)
 }
 
 #[derive(Clone)]
@@ -61,10 +120,11 @@ impl AgentClient {
 
     pub async fn connect_ssh(
         ssh_target: &str,
+        local_forwards: &[SshLocalForward],
         client_name: impl Into<String>,
         events: mpsc::Sender<AgentClientEvent>,
     ) -> Result<(Self, Child), String> {
-        let mut child = ssh_command(ssh_target, "~/.local/bin/yterminal-agent connect")?
+        let mut child = ssh_agent_command(ssh_target, local_forwards)?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -283,6 +343,47 @@ impl AgentClient {
 }
 
 pub fn ssh_command(target: &str, remote_command: &str) -> Result<Command, String> {
+    let mut command = ssh_base_command(target)?;
+    // Bootstrap commands finish before the persistent agent connection starts.
+    command.args([
+        "-o",
+        "ClearAllForwardings=yes",
+        "--",
+        target,
+        remote_command,
+    ]);
+    Ok(command)
+}
+
+fn ssh_agent_command(target: &str, local_forwards: &[SshLocalForward]) -> Result<Command, String> {
+    let mut command = ssh_base_command(target)?;
+    if !local_forwards.is_empty() {
+        // Make these listeners belong to the child we can stop on disconnect,
+        // even when the user's SSH config enables connection sharing.
+        command.args([
+            "-S",
+            "none",
+            "-o",
+            "IgnoreUnknown=ForkAfterAuthentication",
+            "-o",
+            "ForkAfterAuthentication=no",
+            "-o",
+            "ClearAllForwardings=no",
+            "-o",
+            "ExitOnForwardFailure=yes",
+        ]);
+        for (index, forward) in local_forwards.iter().enumerate() {
+            let argument = forward
+                .argument()
+                .map_err(|error| format!("Invalid local forward #{}: {error}", index + 1))?;
+            command.arg("-L").arg(argument);
+        }
+    }
+    command.args(["--", target, "~/.local/bin/yterminal-agent connect"]);
+    Ok(command)
+}
+
+fn ssh_base_command(target: &str) -> Result<Command, String> {
     validate_ssh_target(target)?;
     let program = std::env::var_os("YTERMINAL_SSH_BIN").unwrap_or_else(|| "ssh".into());
     let mut command = Command::new(program);
@@ -297,9 +398,6 @@ pub fn ssh_command(target: &str, remote_command: &str) -> Result<Command, String
             "ServerAliveCountMax=3",
             "-o",
             "ConnectTimeout=8",
-            "--",
-            target,
-            remote_command,
         ])
         .kill_on_drop(true);
     Ok(command)
@@ -331,5 +429,41 @@ mod tests {
         assert!(validate_ssh_target("-oProxyCommand=bad").is_err());
         assert!(validate_ssh_target("host command").is_err());
         assert!(validate_ssh_target("host\nother").is_err());
+    }
+
+    #[test]
+    fn ssh_agent_passes_each_local_forward_to_openssh() {
+        let forwards: Vec<SshLocalForward> = serde_json::from_str(
+            r#"[
+                {"localPort":"8081"},
+                {"bindAddress":"::1","localPort":"9000","remoteHost":"[fd00::1]","remotePort":"http"}
+            ]"#,
+        )
+        .unwrap();
+        let command = ssh_agent_command("office", &forwards).unwrap();
+        let arguments: Vec<_> = command.as_std().get_args().collect();
+        assert!(arguments.contains(&std::ffi::OsStr::new("ExitOnForwardFailure=yes")));
+        assert!(arguments.contains(&std::ffi::OsStr::new("ClearAllForwardings=no")));
+        assert_eq!(
+            &arguments[arguments.len() - 7..],
+            [
+                "-L",
+                "[127.0.0.1]:8081:[localhost]:8081",
+                "-L",
+                "[::1]:9000:[fd00::1]:http",
+                "--",
+                "office",
+                "~/.local/bin/yterminal-agent connect",
+            ],
+        );
+    }
+
+    #[test]
+    fn invalid_port_field_reports_the_rule_before_spawning_ssh() {
+        let forwards: Vec<SshLocalForward> =
+            serde_json::from_str(r#"[{"localPort":"8081"},{"localPort":"9000:localhost:9090"}]"#)
+                .unwrap();
+        let error = ssh_agent_command("office", &forwards).unwrap_err();
+        assert!(error.starts_with("Invalid local forward #2:"));
     }
 }

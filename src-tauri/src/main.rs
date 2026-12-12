@@ -144,6 +144,13 @@ fn main() {
             agent_service::hot_restart_agent_service,
             open_devtools
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running yterminal");
+        .build(tauri::generate_context!())
+        .expect("error while building yterminal")
+        .run(|_app, _event| {
+            #[cfg(unix)]
+            if matches!(_event, tauri::RunEvent::Exit) {
+                let state = _app.state::<host_connection::HostConnectionState>();
+                tauri::async_runtime::block_on(state.close_all());
+            }
+        });
 }

@@ -2074,6 +2074,33 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.remote-forwards {
+  min-width: 0;
+  margin: 12px 0 0;
+  padding: 0;
+  border: 0;
+}
+.remote-forwards legend { padding: 0; }
+.remote-forward-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  margin: 4px 0 8px;
+}
+.remote-forward-field {
+  flex: 1 1 6.5rem;
+  min-width: 0;
+  color: var(--fg-dim);
+  font-size: 11px;
+}
+.remote-forward-field input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 3px;
+}
+.remote-forward-row > button { margin-bottom: 6px; }
 .remote-agent-summary { margin: 8px 0 4px; }
 .remote-agent-actions { margin-top: 8px; }
 .settings-action-btn {

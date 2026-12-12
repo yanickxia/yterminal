@@ -356,7 +356,7 @@ async fn handle_connection(mut ws: WebSocket) {
             Host::Local => AgentClient::connect_local(name, events)
                 .await
                 .map(|client| (client, None)),
-            Host::Ssh { target } => AgentClient::connect_ssh(&target, name, events)
+            Host::Ssh { target } => AgentClient::connect_ssh(&target, &[], name, events)
                 .await
                 .map(|(client, child)| (client, Some(child))),
         }

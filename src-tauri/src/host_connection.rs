@@ -8,7 +8,7 @@ use tokio::process::Child;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use uuid::Uuid;
 use yterminal::agent::paths;
-use yterminal::agent_client::{AgentClient, AgentClientEvent, EVENT_CAPACITY};
+use yterminal::agent_client::{AgentClient, AgentClientEvent, SshLocalForward, EVENT_CAPACITY};
 use yterminal::remote_protocol::{AgentHello, EventBody, RemoteError, RequestBody, ResponseBody};
 use yterminal::ui_frames;
 
@@ -27,11 +27,21 @@ pub struct HostConnectionState {
     connections: Arc<RwLock<HashMap<String, HostConnection>>>,
 }
 
+impl HostConnectionState {
+    pub async fn close_all(&self) {
+        // The OpenSSH children are kill-on-drop. Active forwarding channels
+        // can otherwise keep OpenSSH alive after the app's stdio is gone.
+        self.connections.write().await.clear();
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostConnectOptions {
     pub kind: String,
     pub ssh_target: Option<String>,
+    #[serde(default)]
+    pub local_forwards: Vec<SshLocalForward>,
     pub name: Option<String>,
     pub install_agent: Option<InstallOptions>,
 }
@@ -83,7 +93,8 @@ pub async fn host_connect(
                 .await
                 .map_err(|error| format!("Agent setup failed: {error}"))?;
             }
-            let (client, child) = AgentClient::connect_ssh(target, name, event_tx).await?;
+            let (client, child) =
+                AgentClient::connect_ssh(target, &options.local_forwards, name, event_tx).await?;
             (client, Some(child))
         }
         other => return Err(format!("unknown host connection kind: {other}")),

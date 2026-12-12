@@ -6,6 +6,7 @@ import {
   forgetRemoteWorkspaceHost,
 } from "./workspace-sync";
 import { logger } from "./logger";
+import { isWeb } from "./platform";
 
 const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const retryAttempts = new Map<string, number>();
@@ -21,45 +22,50 @@ export function startConfiguredRemoteHosts(): void {
   }
 }
 
-function connectProfile(profile: SshHostProfile, installAgent = false): Promise<void> {
+function connectProfile(profile: SshHostProfile, installAgent = false, reconnect = false): Promise<void> {
   const existing = inFlight.get(profile.id);
   if (existing) return existing;
-  const pending = connectProfileInner(profile, installAgent).finally(() => {
+  const pending = connectProfileInner(profile, installAgent, reconnect).finally(() => {
     if (inFlight.get(profile.id) === pending) inFlight.delete(profile.id);
   });
   inFlight.set(profile.id, pending);
   return pending;
 }
 
-async function connectProfileInner(profile: SshHostProfile, installAgent: boolean): Promise<void> {
+async function connectProfileInner(
+  profile: SshHostProfile,
+  installAgent: boolean,
+  reconnect: boolean
+): Promise<void> {
   if (paused.has(profile.id)) return;
   const target = profile.sshTarget.trim();
-  if (!target) {
-    useHostStore.getState().setRuntime(profile.id, {
-      status: "error",
-      message: "SSH target is empty",
-    });
-    return;
-  }
   clearRetry(profile.id);
   useHostStore.getState().setRuntime(profile.id, { status: "connecting" });
   const settings = useSettingsStore.getState();
   try {
+    if (reconnect) {
+      await disconnectRemoteWorkspaceHost(profile.id);
+      if (paused.has(profile.id)) return;
+      clearRetry(profile.id);
+      useHostStore.getState().setRuntime(profile.id, { status: "connecting" });
+    }
+    if (!target) throw new Error("SSH target is empty");
     const transport = await connectRemoteWorkspaceHost(
       profile.id,
       profile.name,
       target,
-      installAgent ? {
-        installAgent: {
+      {
+        localForwards: isWeb ? undefined : profile.localForwards,
+        installAgent: installAgent ? {
           githubMirror: settings.githubMirror,
           httpProxy: settings.updateHttpProxy,
-        },
+        } : undefined,
         onInstallProgress: (message) => {
           if (!paused.has(profile.id)) {
             useHostStore.getState().setRuntime(profile.id, { status: "connecting", message });
           }
         },
-      } : undefined
+      }
     );
     if (paused.has(profile.id)) {
       if (forgotten.has(profile.id)) {
@@ -117,6 +123,9 @@ function isPermanentConnectionError(message: string): boolean {
     "incompatible protocol",
     "ssh target is empty",
     "ssh target must not",
+    "invalid local forward",
+    "bad local forwarding specification",
+    "could not request local forwarding",
   ].some((marker) => value.includes(marker));
 }
 
@@ -133,11 +142,10 @@ export async function reconnectRemoteHost(profileId: string, installAgent = fals
   paused.delete(profileId);
   forgotten.delete(profileId);
   clearRetry(profileId);
-  await disconnectRemoteWorkspaceHost(profileId);
   const profile = useHostStore
     .getState()
     .profiles.find((item) => item.id === profileId);
-  if (profile) await connectProfile(profile, installAgent);
+  if (profile) await connectProfile(profile, installAgent, true);
 }
 
 export async function pauseRemoteHost(profileId: string): Promise<void> {

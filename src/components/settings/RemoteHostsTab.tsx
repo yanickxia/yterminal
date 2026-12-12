@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { isWeb } from "../../lib/platform";
-import { useHostStore } from "../../stores/host-store";
+import { useHostStore, type SshHostProfile, type SshLocalForward } from "../../stores/host-store";
 import {
   reconnectRemoteHost,
   removeRemoteHost,
@@ -9,6 +9,7 @@ import {
 import { localHost } from "../../lib/host-transport";
 import { clipboardWrite } from "../../lib/clipboard";
 import { openUrl } from "../../lib/opener";
+import { uid } from "../../lib/uid";
 import {
   agentReleasePage,
   sshAgentInstallScript,
@@ -249,6 +250,13 @@ export function RemoteHostsTab() {
                   updateHost(profile.id, { sshTarget: event.target.value })
                 }
               />
+              {!isWeb && (
+                <LocalPortForwards
+                  forwards={profile.localForwards ?? []}
+                  disabled={state.status === "connecting"}
+                  onChange={(localForwards) => updateHost(profile.id, { localForwards })}
+                />
+              )}
               <div className="remote-agent-actions">
                 <button
                   type="button"
@@ -308,6 +316,69 @@ export function RemoteHostsTab() {
         + Add SSH host
       </button>
     </>
+  );
+}
+
+const forwardFields = [
+  { key: "bindAddress", label: "Local address", placeholder: "127.0.0.1" },
+  { key: "localPort", label: "Local port", placeholder: "8081" },
+  { key: "remoteHost", label: "Remote host", placeholder: "localhost" },
+  { key: "remotePort", label: "Remote port", placeholder: "Same as local" },
+] as const;
+
+function LocalPortForwards({ forwards, disabled, onChange }: {
+  forwards: NonNullable<SshHostProfile["localForwards"]>;
+  disabled: boolean;
+  onChange: (forwards: NonNullable<SshHostProfile["localForwards"]>) => void;
+}) {
+  function addForward() {
+    onChange([...forwards, {
+      id: uid("forward"),
+      bindAddress: "",
+      localPort: "",
+      remoteHost: "",
+      remotePort: "",
+    }]);
+  }
+
+  function updateForward(id: string, field: keyof SshLocalForward, value: string) {
+    onChange(forwards.map((forward) =>
+      forward.id === id ? { ...forward, [field]: value } : forward
+    ));
+  }
+
+  return (
+    <fieldset className="remote-forwards" disabled={disabled}>
+      <legend className="field-label">Local port forwarding</legend>
+      {forwards.map((forward, index) => (
+        <div className="remote-forward-row" key={forward.id}>
+          {forwardFields.map(({ key, label, placeholder }) => (
+            <label className="remote-forward-field" key={key}>
+              <span>{label}</span>
+              <input
+                className="select"
+                value={forward[key]}
+                placeholder={placeholder}
+                spellCheck={false}
+                onChange={(event) => updateForward(forward.id, key, event.target.value)}
+              />
+            </label>
+          ))}
+          <button
+            type="button"
+            className="link-btn"
+            aria-label={`Remove forwarding rule ${index + 1}`}
+            onClick={() => onChange(forwards.filter((item) => item.id !== forward.id))}
+          >
+            Remove
+          </button>
+        </div>
+      ))}
+      <button type="button" className="link-btn" onClick={addForward}>+ Add forward</button>
+      {forwards.length > 0 && (
+        <p className="field-hint">Only the local port is required. Apply changes with Connect / Test.</p>
+      )}
+    </fieldset>
   );
 }
 
