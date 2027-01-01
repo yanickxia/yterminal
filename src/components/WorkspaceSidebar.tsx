@@ -8,6 +8,9 @@ import { useAgentPtyStore } from "../stores/agent-pty-store";
 import { usePaneRuntimeStore } from "../stores/pane-runtime-store";
 import { tabsNeedingAttention } from "../lib/attention";
 import { workspacesAgentStatus } from "../lib/workspace-agents";
+import { ProjectList } from "./ProjectList";
+import { projectFor } from "../lib/projects";
+import { useProjectStore, useProjectUI } from "../stores/project-store";
 import { AgentsSidebar } from "./AgentsSidebar";
 import { EmojiPicker } from "./EmojiPicker";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
@@ -64,6 +67,10 @@ export function WorkspaceSidebar({
   );
   const toggleAi = useAiStore((s) => s.toggleOpen);
   const toggleGit = useGitStore((s) => s.toggleOpen);
+  const projects = useProjectStore((s) => s.projects);
+  const show = useProjectUI((s) => s.show);
+  const projectView = useLayoutStore((s) => s.projectView);
+  const setProjectView = useLayoutStore((s) => s.setProjectView);
   const hostProfiles = useHostStore((s) => s.profiles);
   const hostRuntime = useHostStore((s) => s.runtime);
 
@@ -154,7 +161,6 @@ export function WorkspaceSidebar({
    * was parked.
    */
   function goToAttention(workspaceId: string, tabId: string) {
-    setActive(workspaceId);
     setActiveTab(workspaceId, tabId);
     const ws = useWorkspaceStore
       .getState()
@@ -232,6 +238,14 @@ export function WorkspaceSidebar({
     const closableAfter = sameHost.filter(
       (x, i) => i > idx && !x.pinned
     );
+    const p = projectFor(projects, w);
+    const association: MenuItem = p ? {
+      label: "Project settings · " + p.name,
+      onClick: () => show({ type: "settings", projectId: p.id }),
+    } : {
+      label: "Add to Project…",
+      onClick: () => show({ type: "assign", workspaceId: w.id }),
+    };
     const takeControl: MenuItem = {
       label: "Take Control",
       onClick: () => {
@@ -242,6 +256,7 @@ export function WorkspaceSidebar({
     };
     if (hostId !== "local") {
       return [
+        association,
         takeControl,
         {
           label: "Reconnect Host",
@@ -267,6 +282,7 @@ export function WorkspaceSidebar({
       ];
     }
     return [
+      association,
       takeControl,
       { separator: true },
       {
@@ -335,7 +351,7 @@ export function WorkspaceSidebar({
           ⌕
         </button>
         <div className="rail-list">
-          {hostGroups.map((group) => {
+          {projectView ? <ProjectList rail attention={attentionByWs} agents={agentByWs} /> : hostGroups.map((group) => {
             const hostCollapsed = collapsedHostIds.includes(group.id);
             const label = `${hostCollapsed ? "Expand" : "Collapse"} ${group.name} · ${group.status} · ${group.workspaces.length} workspaces`;
             return (
@@ -448,8 +464,16 @@ export function WorkspaceSidebar({
       style={{ width: sidebarWidth, minWidth: sidebarWidth }}
     >
       <div className="titlebar-drag" data-tauri-drag-region="" aria-hidden="true" />
+      <div className="workspace-mode" role="group" aria-label="Workspace view">
+        <button aria-pressed={!projectView} onClick={() => {
+          setProjectView(false);
+          const active = useWorkspaceStore.getState().activeWorkspace();
+          if (active) setHostCollapsed(active.hostId ?? "local", false);
+        }}>By Host</button>
+        <button aria-pressed={projectView} onClick={() => setProjectView(true)}>By Project</button>
+      </div>
       <div className="sidebar-header">
-        <span>WORKSPACES</span>
+        <span>{projectView ? "PROJECTS" : "WORKSPACES"}</span>
         <div className="sidebar-header-actions">
           <button
             className="icon-btn"
@@ -460,8 +484,8 @@ export function WorkspaceSidebar({
           </button>
           <button
             className="icon-btn"
-            title="New workspace"
-            onClick={() => addWorkspace()}
+            title={projectView ? "New project" : "New workspace"}
+            onClick={() => projectView ? show({ type: "create" }) : addWorkspace()}
           >
             +
           </button>
@@ -519,7 +543,7 @@ export function WorkspaceSidebar({
             ))}
           </div>
         )}
-        {hostGroups.map((group) => {
+        {projectView ? <ProjectList attention={attentionByWs} agents={agentByWs} /> : hostGroups.map((group) => {
           const hostCollapsed = collapsedHostIds.includes(group.id);
           return (
           <div className="ws-host-group" key={group.id}>

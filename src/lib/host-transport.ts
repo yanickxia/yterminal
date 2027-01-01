@@ -89,6 +89,7 @@ export type HostRequest =
     }
   | { method: "git_status"; params: { dir: string } }
   | { method: "git_diff"; params: { dir: string; path: string } }
+  | { method: "validate_directory"; params: { path: string } }
   | { method: "path_is_file"; params: { path: string } }
   | {
       method: "read_text_file";

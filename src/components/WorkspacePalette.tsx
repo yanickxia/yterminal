@@ -1,4 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutStore } from "../stores/layout-store";
+import { useProjectStore } from "../stores/project-store";
+import { hostOf, projectFor } from "../lib/projects";
+import { projectHost, useProjectHosts } from "../lib/project-hosts";
 import { useWorkspaceStore } from "../stores/workspace-store";
 import { usePaneRuntimeStore } from "../stores/pane-runtime-store";
 import { useSettingsStore } from "../stores/settings-store";
@@ -19,7 +23,9 @@ export function WorkspacePalette({
   const copy = workspaceNavigationCopy();
   const workspaces = useWorkspaceStore((s) => s.workspaces);
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
-  const setActiveWorkspace = useWorkspaceStore((s) => s.setActiveWorkspace);
+  const projects = useProjectStore((s) => s.projects);
+  const projectView = useLayoutStore((s) => s.projectView);
+  const hosts = useProjectHosts();
   const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
   const autoTabTitle = useSettingsStore((s) => s.autoTabTitle);
   // Read once: live titles would reorder the results under the cursor.
@@ -47,7 +53,10 @@ export function WorkspacePalette({
           key: `${w.id}/${t.id}`,
           workspaceId: w.id,
           tabId: t.id,
-          workspaceName: w.name,
+          workspaceName: projectView
+            ? [projectFor(projects, w)?.name, projectHost(hosts, hostOf(w)).name, w.name]
+                .filter((label, i, all) => label && all.indexOf(label) === i).join(" · ")
+            : w.name,
           tabName: tabDisplayName(t, titles[t.activePaneId], autoTabTitle),
           workspaceIcon: w.icon,
           isActive: w.id === activeWorkspaceId && w.activeTabId === t.id,
@@ -55,7 +64,7 @@ export function WorkspacePalette({
       }
     }
     return out;
-  }, [workspaces, activeWorkspaceId, titles, autoTabTitle]);
+  }, [workspaces, activeWorkspaceId, titles, autoTabTitle, projects, projectView, hosts]);
 
   // filter + score against the query. Empty query keeps original order, with
   // the currently-active row floated to top for one-tap-back behavior.
@@ -94,7 +103,6 @@ export function WorkspacePalette({
   }, [cursor]);
 
   function jumpTo(workspaceId: string, tabId: string) {
-    if (workspaceId !== activeWorkspaceId) setActiveWorkspace(workspaceId);
     setActiveTab(workspaceId, tabId);
     onClose();
   }
