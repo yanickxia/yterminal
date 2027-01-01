@@ -704,6 +704,28 @@ fn limit_text(mut text: String, max_bytes: usize) -> String {
     text
 }
 
+// portable-pty silently uses HOME for a nonexistent cwd. Check the target
+// on the owner before the client commits a project workspace or tab.
+pub fn validate_directory(path: &str) -> Result<(), String> {
+    let dir = std::path::Path::new(path);
+    if !dir.is_absolute() {
+        return Err("Expected an absolute directory".into());
+    }
+    let metadata = std::fs::metadata(dir).map_err(|err| format!("{path}: {err}"))?;
+    if !metadata.is_dir() {
+        return Err(format!("Not a directory: {path}"));
+    }
+    #[cfg(unix)]
+    {
+        let name = std::ffi::CString::new(path).map_err(|_| "Invalid directory")?;
+        // Entering a directory requires search permission, not read permission.
+        if unsafe { libc::access(name.as_ptr(), libc::X_OK) } != 0 {
+            return Err(format!("{path}: {}", std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
 pub fn path_is_file(path: &str) -> bool {
     std::fs::metadata(path)
         .map(|metadata| metadata.is_file())
@@ -956,12 +978,32 @@ pub fn home_dir() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn validates_project_directories_on_the_owner() {
+        let tmp = std::env::temp_dir();
+        let missing = tmp.join(uuid::Uuid::new_v4().to_string());
+        assert!(validate_directory(tmp.to_str().unwrap()).is_ok());
+        assert!(validate_directory(missing.to_str().unwrap()).is_err());
+        assert!(validate_directory(std::env::current_exe().unwrap().to_str().unwrap()).is_err());
+        assert!(validate_directory("relative").is_err());
+    }
+
     struct TestRepo(PathBuf);
 
     impl Drop for TestRepo {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn project_branch_before_first_commit() {
+        let repo = TestRepo(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        std::fs::create_dir(&repo.0).unwrap();
+        let dir = repo.0.to_str().unwrap();
+        run_git(dir, &["init", "--quiet"]).unwrap();
+        run_git(dir, &["symbolic-ref", "HEAD", "refs/heads/new-project"]).unwrap();
+        assert_eq!(git_status(dir).unwrap().branch, "new-project");
     }
 
     fn repo_with_nested_change() -> TestRepo {

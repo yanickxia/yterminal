@@ -64,7 +64,17 @@ function loadCollapsedHosts(): string[] {
   }
 }
 
+function loadProjectView(): boolean {
+  try {
+    return localStorage.getItem("yterminal.layout.view") === "project";
+  } catch {
+    return false;
+  }
+}
+
 interface LayoutState {
+  projectView: boolean;
+  setProjectView: (enabled: boolean) => void;
   /** Workspace sidebar width in px (ignored while collapsed). */
   sidebarWidth: number;
   /** AI sidebar width in px. */
@@ -83,6 +93,11 @@ interface LayoutState {
 }
 
 export const useLayoutStore = create<LayoutState>((set) => ({
+  projectView: loadProjectView(),
+  setProjectView: (enabled) => {
+    save("yterminal.layout.view", enabled ? "project" : "host");
+    set({ projectView: enabled });
+  },
   sidebarWidth: loadNum(SIDEBAR_W_KEY, 200, SIDEBAR_MIN, SIDEBAR_MAX),
   aiWidth: loadNum(AI_W_KEY, 340, AI_MIN, AI_MAX),
   gitWidth: loadNum(GIT_W_KEY, 300, GIT_MIN, GIT_MAX),

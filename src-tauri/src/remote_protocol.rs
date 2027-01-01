@@ -283,6 +283,9 @@ pub enum RequestBody {
         dir: String,
         path: String,
     },
+    ValidateDirectory {
+        path: String,
+    },
     PathIsFile {
         path: String,
     },

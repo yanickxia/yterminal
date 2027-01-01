@@ -102,7 +102,7 @@ export function startWorkspaceSync(initial: Workspace[]): Promise<void> {
   return startPromise;
 }
 
-export function queueCreateWorkspace(workspace: Workspace): void {
+export function queueCreateWorkspace(workspace: Workspace): Promise<void> | undefined {
   // Startup migration imports the complete local snapshot after seeding; any
   // mutation before start is already represented in that snapshot.
   if (!startPromise) return;
@@ -116,7 +116,7 @@ export function queueCreateWorkspace(workspace: Workspace): void {
   // first take-control hit the wrong agent (`workspace_not_found`) until a
   // restart rebuilt the session with ownership already in place.
   owners.set(workspace.id, hostId);
-  enqueue(workspace.id, async () => {
+  return enqueue(workspace.id, async () => {
     try {
       const connection = await requireHost(hostId);
       const response = await connection.request({
@@ -139,10 +139,14 @@ export function queueCreateWorkspace(workspace: Workspace): void {
 
 export function queueWorkspaceOperation(
   workspaceId: string,
-  operation: WorkspaceOperation
-): void {
+  operation: WorkspaceOperation,
+  expectedHostId?: string
+): Promise<void> | undefined {
   if (!startPromise) return;
-  enqueue(workspaceId, async () => {
+  return enqueue(workspaceId, async () => {
+    if (expectedHostId && owners.get(workspaceId) !== expectedHostId) {
+      throw new Error("Workspace no longer belongs to the selected host.");
+    }
     const hostId = owners.get(workspaceId) ?? LOCAL_HOST_ID;
     let refresh = !revisions.has(revisionKey(hostId, workspaceId));
     for (let attempt = 1; ; attempt++) {
@@ -153,7 +157,7 @@ export function queueWorkspaceOperation(
           : revisions.get(revisionKey(hostId, workspaceId))!;
         const leaseEpoch = await connection.ensureControl(
           workspaceId,
-          hostId === LOCAL_HOST_ID
+          !expectedHostId && hostId === LOCAL_HOST_ID
         );
         const response = await connection.request({
           method: "apply_workspace_op",
@@ -208,19 +212,17 @@ export function queueDeleteWorkspace(workspaceId: string): void {
   });
 }
 
-function enqueue(workspaceId: string, task: () => Promise<void>): void {
+function enqueue(workspaceId: string, task: () => Promise<void>): Promise<void> {
+  // Callers awaiting a confirmed project mutation need the original error.
+  // The shared queue still drains after a failed optimistic operation.
   const previous = queues.get(workspaceId) ?? Promise.resolve();
-  const next = previous
-    .catch(() => {
-      /* a failed predecessor must not permanently poison this workspace */
-    })
-    .then(task)
-    .catch((error) => {
-      logger.error(
-        "workspace",
-        `agent mutation failed workspace=${workspaceId}: ${String(error)}`
-      );
-    });
+  const result = previous.then(task);
+  const next = result.catch((error) => {
+    logger.error(
+      "workspace",
+      `agent mutation failed workspace=${workspaceId}: ${String(error)}`
+    );
+  });
   queues.set(workspaceId, next);
   void next.finally(() => {
     if (queues.get(workspaceId) !== next) return;
@@ -231,9 +233,10 @@ function enqueue(workspaceId: string, task: () => Promise<void>): void {
     const document = documents.get(revisionKey(hostId, workspaceId));
     if (document) sink?.upsert(hostId, document);
   });
+  return result;
 }
 
-async function requireHost(hostId: string): Promise<HostTransport> {
+export async function requireHost(hostId: string): Promise<HostTransport> {
   if (startPromise) await startPromise;
   const host = hosts.get(hostId);
   if (!host) throw new Error(`host is not connected: ${hostId}`);

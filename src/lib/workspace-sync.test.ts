@@ -126,6 +126,14 @@ describe("workspace optimistic projection", () => {
     ]);
   });
 
+  it("rejects a stale project owner before routing a mutation and keeps the queue usable", async () => {
+    await startWorkspaceSync([]);
+    const operation: WorkspaceOperation = { op: "remove_tab", data: { tab_id: "missing" } };
+    await expect(queueWorkspaceOperation("w", operation, "ssh-host")).rejects.toThrow("selected host");
+    await expect(queueWorkspaceOperation("w", operation, "local")).resolves.toBeUndefined();
+    await flushWorkspaceOperations("w");
+  });
+
   it("owns a newly created workspace synchronously so its first pane routes to the right host", async () => {
     configureWorkspaceProjection({
       replaceHost: () => {},

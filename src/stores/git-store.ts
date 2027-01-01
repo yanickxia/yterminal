@@ -5,6 +5,7 @@
 // whenever the active tab changes or the window regains focus.
 
 import { create } from "zustand";
+import { useLayoutStore } from "./layout-store";
 import { gitStatus, type GitStatus } from "../lib/git";
 import { getSessionCwd } from "../lib/terminal-manager";
 import { useWorkspaceStore } from "./workspace-store";
@@ -67,7 +68,7 @@ interface GitState {
   /**
    * Recompute git status for the active tab's cwd. Cheap and idempotent — safe
    * to call on every tab switch / focus. No-ops (clears to EMPTY) when there's
-   * no active shell. Skips the work entirely while the panel is closed.
+   * no active shell. Also supplies the project status bar when the panel is closed.
    */
   refresh: () => Promise<void>;
 }
@@ -94,7 +95,7 @@ export const useGitStore = create<GitState>((set, get) => ({
     if (open) void get().refresh();
   },
   refresh: async () => {
-    if (!get().open) return;
+    if (!get().open && !useLayoutStore.getState().projectView) return;
     const seq = ++refreshSeq;
     const context = activePaneContext();
     if (!context) {

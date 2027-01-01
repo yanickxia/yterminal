@@ -3,13 +3,17 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useWorkspaceStore, ensureSeedWorkspace } from "./stores/workspace-store";
 import { useSettingsStore } from "./stores/settings-store";
 import { usePaneRuntimeStore } from "./stores/pane-runtime-store";
+import { ProjectDialog } from "./components/ProjectDialog";
+import { observeProjects, selectProject, useProjectStore, useProjectUI } from "./stores/project-store";
+import { projectFor, projectTabs, workspaceTabs } from "./lib/projects";
+import { mutateTab } from "./lib/project-actions";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { TabBar } from "./components/TabBar";
 import { PaneRenderer } from "./components/PaneRenderer";
 import { SearchBox } from "./components/SearchBox";
 import { disposeSession, initShell, addTabInheritingCwd, setOnCommandSettled, pruneSessionsToWorkspaceProjection } from "./lib/terminal-manager";
 import { applyAppearance, startAppearanceSync } from "./lib/terminal-appearance";
-import { collectLeafIds } from "./lib/pane-tree";
+import { collectLeafIds, findLeaf } from "./lib/pane-tree";
 import { pruneScrollback, preloadScrollbacks } from "./lib/scrollback";
 import { loadConfigFromDisk, startConfigAutoSave } from "./lib/config";
 import { registerSystemFonts } from "./lib/themes";
@@ -21,6 +25,7 @@ import { AppDivider } from "./components/AppDivider";
 import { useViewerStore } from "./stores/viewer-store";
 import { useAiStore } from "./stores/ai-store";
 import { useGitStore } from "./stores/git-store";
+import { useHostStore } from "./stores/host-store";
 import { useLayoutStore } from "./stores/layout-store";
 import { clearAttention } from "./stores/attention-store";
 import { logger, installGlobalErrorLogging, setVerbose } from "./lib/logger";
@@ -100,6 +105,15 @@ export default function App() {
   const sidebarWidth = useLayoutStore((s) => s.sidebarWidth);
   const setSidebarWidth = useLayoutStore((s) => s.setSidebarWidth);
   const sidebarCollapsed = useLayoutStore((s) => s.sidebarCollapsed);
+  const projectView = useLayoutStore((s) => s.projectView);
+  const projects = useProjectStore((s) => s.projects);
+  const emptyId = useWorkspaceStore((s) => s.emptyProject?.id);
+  const emptyProject = projectView && emptyId ? projects.find((p) => p.id === emptyId) : undefined;
+  const openFirstTab = useCallback(() => {
+    if (emptyId) useProjectUI.getState().show({ type: "link", projectId: emptyId });
+  }, [emptyId]);
+
+  useEffect(observeProjects, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -216,7 +230,7 @@ export default function App() {
 
   // Auto-refresh the git sidebar after every command: the shell emits OSC 7 on
   // each prompt, which terminal-manager debounces into this callback. The store
-  // no-ops while the panel is closed, so this is free when the sidebar is hidden.
+  // skips refreshes when both the Git panel and project status bar are hidden.
   useEffect(() => {
     setOnCommandSettled(() => {
       void useGitStore.getState().refresh();
@@ -242,6 +256,13 @@ export default function App() {
   }, []);
 
   const activeTab = ws?.tabs.find((t) => t.id === ws.activeTabId);
+  const activeHostStatus = useHostStore((s) =>
+    ws?.hostId && ws.hostId !== "local" ? s.runtime[ws.hostId]?.status ?? "offline" : "online"
+  );
+  const activeCwd = projectView && activeTab && findLeaf(activeTab.root, activeTab.activePaneId)?.cwd;
+  const project = projectView ? projectFor(projects, ws) : undefined;
+  const members = useWorkspaceStore((s) => project ? s.workspaces : null);
+  const visibleTabs = project && members ? projectTabs(project, members) : ws ? workspaceTabs(ws) : [];
 
   // keyboard shortcuts: split / close pane
   useEffect(() => {
@@ -250,6 +271,7 @@ export default function App() {
       // sub-variants); Linux/Windows use Ctrl+Shift(+Alt for sub-variants) —
       // bare Ctrl+letter is deliberately NOT matched so terminal control chars
       // (Ctrl+W delete-word, Ctrl+T, …) still reach the shell. See app-shortcut.ts.
+      if (useProjectUI.getState().dialog) return;
       const sc = matchAppShortcut(e, isMac);
       if (!sc) return;
       // `consume` marks the shortcut as handled: preventDefault stops the
@@ -264,6 +286,9 @@ export default function App() {
       const store = useWorkspaceStore.getState();
       const { workspaces, activeWorkspaceId } = store;
       const ws = workspaces.find((w) => w.id === activeWorkspaceId);
+      const { projectView } = useLayoutStore.getState();
+      const { projects } = useProjectStore.getState();
+      const emptyProject = store.emptyProject;
       switch (sc.action) {
         case "palette":
           consume();
@@ -282,14 +307,24 @@ export default function App() {
           return;
         case "newWorkspace":
           consume();
-          store.addWorkspace();
+          if (projectView) useProjectUI.getState().show({ type: "create" });
+          else store.addWorkspace();
           return;
         case "newTab":
           consume();
           if (ws) void addTabInheritingCwd(ws.id);
+          else if (emptyProject) useProjectUI.getState().show({ type: "link", projectId: emptyProject.id });
           return;
         case "switchWorkspace": {
-          // Jump to the Nth workspace in sidebar order (visual order).
+          // Projects precede unassigned workspaces in the project sidebar.
+          if (projectView) {
+            const p = projects[sc.n - 1];
+            const loose = workspaces.filter((w) => !projectFor(projects, w))[sc.n - 1 - projects.length];
+            if (p || loose) consume();
+            if (p) selectProject(p);
+            else if (loose) store.setActiveWorkspace(loose.id);
+            return;
+          }
           const target = workspaces[sc.n - 1];
           if (target) {
             consume();
@@ -298,19 +333,39 @@ export default function App() {
           return;
         }
         case "switchTab": {
-          // Jump to the Nth tab of the current workspace (visual order).
+          // A project tab can belong to another workspace.
           if (!ws) return;
-          const target = ws.tabs[sc.n - 1];
+          const active = projectView ? projectFor(projects, ws) : undefined;
+          const target = (active ? projectTabs(active, workspaces) : workspaceTabs(ws))[sc.n - 1];
           if (target) {
             consume();
-            store.setActiveTab(ws.id, target.id);
+            store.setActiveTab(target.workspace.id, target.tab.id);
           }
           return;
         }
       }
       // Remaining actions need an active tab.
+      if (emptyProject) {
+        consume();
+        return;
+      }
       if (!ws || !ws.activeTabId) return;
       const curTab = ws.tabs.find((t) => t.id === ws.activeTabId);
+      if (projectView && curTab && (sc.action === "closeCascade" || sc.action === "closePane" || sc.action === "split")) {
+        consume();
+        mutateTab(ws, () => {
+          if (sc.action === "split") {
+            if (!curTab.file) store.splitActivePane(ws.id, curTab.id, sc.column ? "column" : "row");
+          } else if (curTab.file) {
+            useViewerStore.getState().drop(curTab.id);
+            store.removeTab(ws.id, curTab.id);
+          } else {
+            disposeSession(curTab.activePaneId);
+            store.closePane(ws.id, curTab.id, curTab.activePaneId);
+          }
+        });
+        return;
+      }
       // File-viewer tabs have no shell: split/search don't apply, and close
       // skips session disposal (just forgets the cached content).
       if (curTab?.file) {
@@ -379,10 +434,10 @@ export default function App() {
 
   // Recompute git status when the active tab (or its focused pane) changes, and
   // when the git sidebar is opened — the panel tracks the active tab's cwd. The
-  // store no-ops while the panel is closed, so this is cheap.
+  // project status bar also follows the active pane while the panel is closed.
   useEffect(() => {
-    void useGitStore.getState().refresh();
-  }, [activeTab?.id, activeTab?.activePaneId, gitOpen]);
+    if (ready) void useGitStore.getState().refresh();
+  }, [ready, activeTab?.id, activeTab?.activePaneId, gitOpen, projectView, activeCwd, activeHostStatus]);
 
   // Stable callbacks passed into PaneRenderer / PaneTerminal. Fresh identities
   // would defeat their memoization. Terminals refit themselves through a
@@ -417,6 +472,7 @@ export default function App() {
 
   return (
     <div className={`app${compactTitlebar ? " compact-titlebar" : ""}${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
+      <ProjectDialog />
       <WorkspaceSidebar onOpenPalette={() => setPaletteOpen(true)} />
       {!sidebarCollapsed && (
         <AppDivider
@@ -425,16 +481,30 @@ export default function App() {
         />
       )}
       <div className="main">
-        {compactTitlebar && (!ready || !ws) && (
+        {compactTitlebar && (!ready || (!ws && !emptyProject)) && (
           <div className="titlebar-drag" data-tauri-drag-region="" aria-hidden="true" />
         )}
         {!ready ? (
           <div className="empty">
             {startupError ? `Agent startup failed: ${startupError}` : "Starting…"}
           </div>
+        ) : emptyProject ? (
+          <>
+            <div className="tabbar">
+              <button className="icon-btn tab-add" title="Open first tab" onClick={openFirstTab}>+</button>
+              <div className="tabbar-spacer" data-tauri-drag-region="" aria-hidden="true" />
+            </div>
+            <div className="empty project-empty">
+              <h2>{emptyProject.name}</h2>
+              <p>Choose a host and working directory for your first tab.</p>
+              <button className="settings-action-btn" onClick={openFirstTab}>
+                Open first tab <kbd>{isMac ? "⌘T" : "Ctrl+Shift+T"}</kbd>
+              </button>
+            </div>
+          </>
         ) : ws ? (
           <>
-            <TabBar workspace={ws} />
+            <TabBar workspace={ws} entries={visibleTabs} project={project} />
             <div className="terminal-area">
               {activeTab ? (
                 activeTab.file ? (
@@ -471,7 +541,11 @@ export default function App() {
           </>
         ) : (
           <div className="empty">
-            {isWeb ? (
+            {projectView ? (
+              <button type="button" className="settings-action-btn" onClick={() => useProjectUI.getState().show({ type: "create" })}>
+                Open a project
+              </button>
+            ) : isWeb ? (
               <button type="button" className="settings-action-btn" onClick={() => addWorkspace()}>
                 New workspace
               </button>

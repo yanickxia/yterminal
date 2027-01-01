@@ -1,5 +1,12 @@
-import { useState, useRef, type MouseEvent } from "react";
-import { useWorkspaceStore } from "../stores/workspace-store";
+import { useState, useRef, useEffect, type MouseEvent } from "react";
+import { useLayoutStore } from "../stores/layout-store";
+import { useProjectStore, useProjectUI } from "../stores/project-store";
+import { projectHost, useProjectHosts } from "../lib/project-hosts";
+import { hostOf, tabKey, type Project, type TabEntry } from "../lib/projects";
+import { chooseProjectHost, mutateTab, projectError } from "../lib/project-actions";
+import { reconnectRemoteHost } from "../lib/remote-host-manager";
+import { useHostStore } from "../stores/host-store";
+import { insertAtAnchor, useWorkspaceStore } from "../stores/workspace-store";
 import type { Tab, Workspace } from "../lib/types";
 import {
   addTabInheritingCwd,
@@ -31,7 +38,34 @@ function TabLabel({ tab }: { tab: Tab }) {
   return <span className="tab-name">{tabDisplayName(tab, title, autoTabTitle)}</span>;
 }
 
-export function TabBar({ workspace }: { workspace: Workspace }) {
+export function TabBar({
+  workspace,
+  entries,
+  project,
+}: {
+  workspace: Workspace;
+  entries: TabEntry[];
+  project?: Project;
+}) {
+  const projectView = useLayoutStore((s) => s.projectView);
+  const hosts = useProjectHosts();
+  const show = useProjectUI((s) => s.show);
+  const edit = useProjectStore((s) => s.edit);
+  const [picker, setPicker] = useState<{ x: number; y: number } | null>(null);
+  const activeKey = workspace.activeTabId && tabKey(workspace, workspace.activeTabId);
+  const activeRef = useRef<HTMLDivElement>(null);
+  const trackRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    setPicker(null);
+    const track = trackRef.current;
+    const active = activeRef.current;
+    if (!track || !active || !projectView) return;
+    const reveal = () => active.scrollIntoView({ block: "nearest", inline: "nearest" });
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(track);
+    return () => observer.disconnect();
+  }, [activeKey, projectView]);
   const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
   const removeTab = useWorkspaceStore((s) => s.removeTab);
   const renameTab = useWorkspaceStore((s) => s.renameTab);
@@ -70,7 +104,34 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
     x: number;
     y: number;
   } | null>(null);
-  const isRemoteWorkspace = (workspace.hostId ?? "local") !== "local";
+  const menuEntry = entries.find((e) => e.id === ctxMenu?.tabId);
+
+  function hostItems(p: Project): MenuItem[] {
+    return [
+      ...hosts.map((h) => {
+        const binding = p.bindings.find((b) => b.hostId === h.id);
+        const online = h.status === "online";
+        return {
+          label: h.name + " · " + (online ? "Online" : h.status),
+          detail: online ? (binding?.rootCwd ?? "Set directory…") : "Reconnect…",
+          disabled: h.status === "connecting",
+          onClick: async () => {
+            if (!online) {
+              await reconnectRemoteHost(h.id);
+              const state = useHostStore.getState().runtime[h.id];
+              if (state?.status !== "online") {
+                projectError(new Error(state?.message ?? "Host is offline."));
+                return;
+              }
+            }
+            chooseProjectHost(p, h.id);
+          },
+        };
+      }),
+      { separator: true },
+      { label: "Project settings…", onClick: () => show({ type: "settings", projectId: p.id }) },
+    ];
+  }
 
   function toggleIconPicker(tabId: string, e: MouseEvent) {
     e.stopPropagation();
@@ -82,19 +143,16 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
     setIconPicker({ id: tabId, anchor: { x: r.left, y: r.bottom } });
   }
 
-  function commitRename(tabId: string) {
+  function commitRename({ workspace: owner, tab }: TabEntry) {
     const trimmed = draft.trim();
-    if (trimmed) {
-      renameTab(workspace.id, tabId, trimmed);
-    } else {
-      // Clearing the field = "reset to auto name": drop the manual customName so
-      // the shell/agent title stream drives the tab again, and re-apply the last
-      // reported title immediately. No-op for file tabs (no title stream).
-      const tab = workspace.tabs.find((t) => t.id === tabId);
-      clearTabCustomName(workspace.id, tabId);
-      if (tab && !tab.file) reapplyPaneTitle(tab.activePaneId);
-    }
     setEditingId(null);
+    mutateTab(owner, () => {
+      if (trimmed) renameTab(owner.id, tab.id, trimmed);
+      else {
+        clearTabCustomName(owner.id, tab.id);
+        if (!tab.file) reapplyPaneTitle(tab.activePaneId);
+      }
+    });
   }
 
   function beginEdit(tabId: string, name: string) {
@@ -104,30 +162,24 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
 
   // single click activates the tab; a second click on the same tab within
   // 400ms enters rename mode (manual dblclick because draggable swallows it).
-  function onTabClick(tabId: string, name: string) {
-    setActiveTab(workspace.id, tabId);
+  function onTabClick({ id: tabId, tab, workspace: owner }: TabEntry) {
+    setActiveTab(owner.id, tab.id);
     const now = Date.now();
     const prev = lastClick.current;
     if (prev.id === tabId && now - prev.t < 400) {
-      beginEdit(tabId, name);
+      beginEdit(tabId, currentTabName(tab));
       lastClick.current = { id: "", t: 0 };
     } else {
       lastClick.current = { id: tabId, t: now };
     }
   }
 
-  function closeTab(tabId: string) {
-    const tab = workspace.tabs.find((t) => t.id === tabId);
-    if (tab) {
-      if (tab.file) {
-        // file tabs have no live shell; just forget their cached content.
-        useViewerStore.getState().drop(tab.id);
-      } else {
-        // kill every shell in this tab's split tree
-        for (const paneId of collectLeafIds(tab.root)) disposeSession(paneId);
-      }
-    }
-    removeTab(workspace.id, tabId);
+  function closeTab({ workspace: owner, tab }: TabEntry) {
+    mutateTab(owner, () => {
+      if (tab.file) useViewerStore.getState().drop(tab.id);
+      else for (const paneId of collectLeafIds(tab.root)) disposeSession(paneId);
+      removeTab(owner.id, tab.id);
+    });
   }
 
   function unloadTab(tab: Tab) {
@@ -149,31 +201,27 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
     }
   }
 
-  function buildMenu(tab: Tab): MenuItem[] {
-    const idx = workspace.tabs.findIndex((t) => t.id === tab.id);
-    const closableOthers = workspace.tabs.filter(
-      (t) => t.id !== tab.id && !t.pinned
-    );
-    const closableBefore = workspace.tabs.filter(
-      (t, i) => i < idx && !t.pinned
-    );
-    const closableAfter = workspace.tabs.filter(
-      (t, i) => i > idx && !t.pinned
-    );
-    return [
+  function buildMenu(entry: TabEntry): MenuItem[] {
+    const { workspace: owner, tab } = entry;
+    const isRemoteWorkspace = hostOf(owner) !== "local";
+    const idx = owner.tabs.findIndex((t) => t.id === tab.id);
+    const closableOthers = owner.tabs.filter((t) => t.id !== tab.id && !t.pinned);
+    const closableBefore = owner.tabs.filter((t, i) => i < idx && !t.pinned);
+    const closableAfter = owner.tabs.filter((t, i) => i > idx && !t.pinned);
+    const items: MenuItem[] = [
       {
         label: tab.pinned ? "Unpin" : "Pin",
-        onClick: () => toggleTabPin(workspace.id, tab.id),
+        onClick: () => toggleTabPin(owner.id, tab.id),
       },
       {
         label: "Rename",
-        onClick: () => beginEdit(tab.id, currentTabName(tab)),
+        onClick: () => beginEdit(entry.id, currentTabName(tab)),
       },
       ...(isRemoteWorkspace && !tab.file
         ? [
             {
               label: "Unload From This Device",
-              disabled: tab.id === workspace.activeTabId,
+              disabled: entry.id === activeKey,
               onClick: () => unloadTab(tab),
             },
           ]
@@ -185,10 +233,11 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
         ? [
             {
               label: "Use Auto Name",
-              onClick: () => {
-                clearTabCustomName(workspace.id, tab.id);
-                reapplyPaneTitle(tab.activePaneId);
-              },
+              onClick: () =>
+                mutateTab(owner, () => {
+                  clearTabCustomName(owner.id, tab.id);
+                  reapplyPaneTitle(tab.activePaneId);
+                }),
             },
           ]
         : []),
@@ -196,14 +245,18 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
       {
         label: "Close",
         danger: true,
-        onClick: () => closeTab(tab.id),
+        onClick: () => closeTab(entry),
       },
+    ];
+    if (projectView) return items;
+    return [
+      ...items,
       {
         label: "Close Others",
         disabled: closableOthers.length === 0,
         onClick: () => {
           disposeTabs(closableOthers);
-          closeOtherTabs(workspace.id, tab.id);
+          closeOtherTabs(owner.id, tab.id);
         },
       },
       {
@@ -211,7 +264,7 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
         disabled: closableBefore.length === 0,
         onClick: () => {
           disposeTabs(closableBefore);
-          closeTabsBefore(workspace.id, tab.id);
+          closeTabsBefore(owner.id, tab.id);
         },
       },
       {
@@ -219,7 +272,7 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
         disabled: closableAfter.length === 0,
         onClick: () => {
           disposeTabs(closableAfter);
-          closeTabsAfter(workspace.id, tab.id);
+          closeTabsAfter(owner.id, tab.id);
         },
       },
     ];
@@ -227,182 +280,235 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
 
   function onDrop(targetId: string, side: "before" | "after") {
     if (dragId && dragId !== targetId) {
-      reorderTab(workspace.id, dragId, targetId, side);
+      if (project) {
+        const order = insertAtAnchor(entries, dragId, targetId, side).map((entry) => entry.id);
+        edit(project.id, { order });
+      } else {
+        const from = entries.find((e) => e.id === dragId);
+        const to = entries.find((e) => e.id === targetId);
+        if (from && to) reorderTab(workspace.id, from.tab.id, to.tab.id, side);
+      }
     }
     setDragId(null);
     setOver(null);
   }
 
   return (
-    <div className="tabbar">
-      {workspace.tabs.map((t) => {
-        const isOver = over?.id === t.id && dragId && t.id !== dragId;
-        const dragSrc = dragId
-          ? workspace.tabs.find((x) => x.id === dragId)
-          : null;
-        // Cross-segment drops (pinned vs unpinned) are rejected — see store.
-        // We mirror that here so the indicator stays hidden and the dropEffect
-        // shows "no entry" before the user even releases.
-        const allowed =
-          !dragSrc || Boolean(dragSrc.pinned) === Boolean(t.pinned);
-        return (
-        <div
-          key={t.id}
-          className={
-            "tab" +
-            (t.id === workspace.activeTabId ? " active" : "") +
-            (t.id === dragId ? " dragging" : "") +
-            (isOver && allowed && over!.side === "before" ? " drag-over-before" : "") +
-            (isOver && allowed && over!.side === "after" ? " drag-over-after" : "") +
-            (t.pinned ? " pinned" : "")
-          }
-          draggable={editingId !== t.id}
-          onDragStart={(e) => {
-            setDragId(t.id);
-            e.dataTransfer.effectAllowed = "move";
-            // WebKit (WKWebView) silently cancels the drop event unless
-            // setData was called at least once during dragstart. The actual
-            // payload doesn't matter — we read state from React, not from
-            // dataTransfer — but the call has to happen.
-            e.dataTransfer.setData("text/plain", t.id);
-          }}
-          onDragOver={(e) => {
-            if (!allowed) {
-              e.preventDefault();
-              e.dataTransfer.dropEffect = "none";
-              if (over) setOver(null);
-              return;
-            }
-            e.preventDefault();
-            e.dataTransfer.dropEffect = "move";
-            const r = e.currentTarget.getBoundingClientRect();
-            const side: "before" | "after" =
-              e.clientX < r.left + r.width / 2 ? "before" : "after";
-            if (over?.id !== t.id || over?.side !== side) {
-              setOver({ id: t.id, side });
-            }
-          }}
-          onDrop={(e) => {
-            e.preventDefault();
-            if (!allowed || !over) {
-              setDragId(null);
-              setOver(null);
-              return;
-            }
-            onDrop(t.id, over.side);
-          }}
-          onDragEnd={() => {
-            setDragId(null);
-            setOver(null);
-          }}
-          onClick={() => onTabClick(t.id, currentTabName(t))}
-          onDoubleClick={() => beginEdit(t.id, currentTabName(t))}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            setCtxMenu({ tabId: t.id, x: e.clientX, y: e.clientY });
-          }}
-        >
-          {editingId === t.id ? (
-            <input
-              autoFocus
-              className="tab-rename"
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onBlur={() => commitRename(t.id)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") commitRename(t.id);
-                if (e.key === "Escape") setEditingId(null);
+    <div className={"tabbar" + (projectView ? " project-tabs" : "")}>
+      <div ref={trackRef} className="tab-track">
+        {entries.map((entry) => {
+          const { tab: t, id: key, workspace: owner } = entry;
+          const host = projectHost(hosts, hostOf(owner));
+          const isRemoteWorkspace = host.id !== "local";
+          const isOver = over?.id === key && dragId && key !== dragId;
+          const dragSrc = dragId ? entries.find((x) => x.id === dragId)?.tab : null;
+          // Cross-segment drops (pinned vs unpinned) are rejected — see store.
+          // We mirror that here so the indicator stays hidden and the dropEffect
+          // shows "no entry" before the user even releases.
+          const allowed = !dragSrc || Boolean(dragSrc.pinned) === Boolean(t.pinned);
+          return (
+            <div
+              key={key}
+              ref={key === activeKey ? activeRef : undefined}
+              className={
+                "tab" +
+                (key === activeKey ? " active" : "") +
+                (key === dragId ? " dragging" : "") +
+                (isOver && allowed && over!.side === "before" ? " drag-over-before" : "") +
+                (isOver && allowed && over!.side === "after" ? " drag-over-after" : "") +
+                (t.pinned ? " pinned" : "")
+              }
+              draggable={editingId !== key}
+              onDragStart={(e) => {
+                setDragId(key);
+                e.dataTransfer.effectAllowed = "move";
+                // WebKit (WKWebView) silently cancels the drop event unless
+                // setData was called at least once during dragstart. The actual
+                // payload doesn't matter — we read state from React, not from
+                // dataTransfer — but the call has to happen.
+                e.dataTransfer.setData("text/plain", key);
               }}
-              onClick={(e) => e.stopPropagation()}
-            />
-          ) : (
-            <>
-              {t.pinned && <span className="tab-pin" title="Pinned">📌</span>}
-              {t.icon ? (
-                <button
-                  className="tab-icon"
-                  title="Right-click to change icon"
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    toggleIconPicker(t.id, e);
+              onDragOver={(e) => {
+                if (!allowed) {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "none";
+                  if (over) setOver(null);
+                  return;
+                }
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "move";
+                const r = e.currentTarget.getBoundingClientRect();
+                const side: "before" | "after" =
+                  e.clientX < r.left + r.width / 2 ? "before" : "after";
+                if (over?.id !== key || over?.side !== side) {
+                  setOver({ id: key, side });
+                }
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                if (!allowed || !over) {
+                  setDragId(null);
+                  setOver(null);
+                  return;
+                }
+                onDrop(key, over.side);
+              }}
+              onDragEnd={() => {
+                setDragId(null);
+                setOver(null);
+              }}
+              onClick={() => onTabClick(entry)}
+              onDoubleClick={() => beginEdit(key, currentTabName(t))}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setCtxMenu({ tabId: key, x: e.clientX, y: e.clientY });
+              }}
+            >
+              {editingId === key ? (
+                <input
+                  autoFocus
+                  className="tab-rename"
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onBlur={() => commitRename(entry)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") commitRename(entry);
+                    if (e.key === "Escape") setEditingId(null);
                   }}
-                >
-                  {t.icon}
-                </button>
-              ) : t.file ? (
-                <span className="tab-icon tab-icon-type" title="File">
-                  {defaultTabIcon(t)}
-                </span>
-              ) : (
-                <button
-                  className="tab-icon tab-icon-type"
-                  title="Terminal — right-click to set icon"
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    toggleIconPicker(t.id, e);
-                  }}
-                >
-                  {defaultTabIcon(t)}
-                </button>
-              )}
-              <TabLabel tab={t} />
-              {isRemoteWorkspace && !t.file && (
-                <button
-                  className="icon-btn tab-unload"
-                  title={
-                    t.id === workspace.activeTabId
-                      ? "Switch away before unloading this remote tab"
-                      : "Unload this remote tab from this device"
-                  }
-                  disabled={t.id === workspace.activeTabId}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    unloadTab(t);
-                  }}
-                >
-                  ⏏
-                </button>
-              )}
-              <button
-                className="icon-btn tab-close"
-                title="Close tab"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  closeTab(t.id);
-                }}
-              >
-                ×
-              </button>
-              {iconPicker?.id === t.id && (
-                <EmojiPicker
-                  anchor={iconPicker.anchor}
-                  onPick={(emoji) => setTabIcon(workspace.id, t.id, emoji)}
-                  onClose={() => setIconPicker(null)}
+                  onClick={(e) => e.stopPropagation()}
                 />
+              ) : (
+                <>
+                  {t.pinned && (
+                    <span className="tab-pin" title="Pinned">
+                      📌
+                    </span>
+                  )}
+                  {t.icon ? (
+                    <button
+                      className="tab-icon"
+                      title="Right-click to change icon"
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        toggleIconPicker(key, e);
+                      }}
+                    >
+                      {t.icon}
+                    </button>
+                  ) : t.file ? (
+                    <span className="tab-icon tab-icon-type" title="File">
+                      {defaultTabIcon(t)}
+                    </span>
+                  ) : (
+                    <button
+                      className="tab-icon tab-icon-type"
+                      title="Terminal — right-click to set icon"
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        toggleIconPicker(key, e);
+                      }}
+                    >
+                      {defaultTabIcon(t)}
+                    </button>
+                  )}
+                  <TabLabel tab={t} />
+                  {projectView && (
+                    <span
+                      className={
+                        "tab-host " +
+                        (isRemoteWorkspace ? "remote" : "local") +
+                        (host.status === "online" ? "" : " offline")
+                      }
+                      data-tint={hosts.indexOf(host) % 4}
+                      title={host.name + " · " + host.status + " · " + owner.name}
+                    >
+                      {host.name}
+                      {host.status !== "online" && " · Offline"}
+                    </span>
+                  )}
+                  {!projectView && isRemoteWorkspace && !t.file && (
+                    <button
+                      className="icon-btn tab-unload"
+                      title={
+                        key === activeKey
+                          ? "Switch away before unloading this remote tab"
+                          : "Unload this remote tab from this device"
+                      }
+                      disabled={key === activeKey}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        unloadTab(t);
+                      }}
+                    >
+                      ⏏
+                    </button>
+                  )}
+                  <button
+                    className="icon-btn tab-close"
+                    title="Close tab"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeTab(entry);
+                    }}
+                  >
+                    ×
+                  </button>
+                  {iconPicker?.id === key && (
+                    <EmojiPicker
+                      anchor={iconPicker.anchor}
+                      onPick={(emoji) => mutateTab(owner, () => setTabIcon(owner.id, t.id, emoji))}
+                      onClose={() => setIconPicker(null)}
+                    />
+                  )}
+                </>
               )}
-            </>
-          )}
-        </div>
-        );
-      })}
+            </div>
+          );
+        })}
+      </div>
       <button
         className="icon-btn tab-add"
-        title="New tab (⌘T)"
+        title={
+          projectView ? "New tab on " + projectHost(hosts, hostOf(workspace)).name : "New tab (⌘T)"
+        }
         onClick={() => addTabInheritingCwd(workspace.id)}
       >
         +
       </button>
 
+      {project && (
+        <button
+          className="icon-btn project-picker"
+          title="New tab on another host"
+          aria-haspopup="true"
+          aria-expanded={!!picker}
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            setPicker({ x: rect.left - 28, y: rect.bottom + 5 });
+          }}
+        >
+          ⌄
+        </button>
+      )}
+      {project && picker && (
+        <ContextMenu
+          items={hostItems(project)}
+          x={picker.x}
+          y={picker.y}
+          onClose={() => setPicker(null)}
+        />
+      )}
       <div className="tabbar-spacer" data-tauri-drag-region="" aria-hidden="true" />
 
-      {workspace.activeTabId &&
-        !workspace.tabs.find((t) => t.id === workspace.activeTabId)?.file && (
+      {workspace.activeTabId && !workspace.tabs.find((t) => t.id === workspace.activeTabId)?.file && (
         <>
           <button
             className="icon-btn"
             title="Split right (Cmd/Ctrl+D)"
             onClick={() =>
-              splitActivePane(workspace.id, workspace.activeTabId!, "row")
+              mutateTab(workspace, () => splitActivePane(workspace.id, workspace.activeTabId!, "row"))
             }
           >
             ▮▮
@@ -411,7 +517,9 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
             className="icon-btn"
             title="Split down (Cmd/Ctrl+Shift+D)"
             onClick={() =>
-              splitActivePane(workspace.id, workspace.activeTabId!, "column")
+              mutateTab(workspace, () =>
+                splitActivePane(workspace.id, workspace.activeTabId!, "column"),
+              )
             }
           >
             ⬓
@@ -419,18 +527,14 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
         </>
       )}
 
-      {ctxMenu && (() => {
-        const tab = workspace.tabs.find((t) => t.id === ctxMenu.tabId);
-        if (!tab) return null;
-        return (
-          <ContextMenu
-            items={buildMenu(tab)}
-            x={ctxMenu.x}
-            y={ctxMenu.y}
-            onClose={() => setCtxMenu(null)}
-          />
-        );
-      })()}
+      {ctxMenu && menuEntry && (
+        <ContextMenu
+          items={buildMenu(menuEntry)}
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
     </div>
   );
 }

@@ -47,6 +47,10 @@ import {
   loadScrollback,
   clearScrollback,
 } from "./scrollback";
+import { useLayoutStore } from "../stores/layout-store";
+import { useProjectStore } from "../stores/project-store";
+import { hostOf, matchesBinding, projectFor } from "./projects";
+import { openProjectTab, projectError, mutateTab } from "./project-actions";
 import { resolveScrollback, useSettingsStore } from "../stores/settings-store";
 import { flushWorkspacePersistence, useWorkspaceStore } from "../stores/workspace-store";
 import { markAttention } from "../stores/attention-store";
@@ -1404,6 +1408,7 @@ export async function addTabInheritingCwd(workspaceId: string) {
   const store = useWorkspaceStore.getState();
   const ws = store.workspaces.find((w) => w.id === workspaceId);
   if (!ws) return;
+  const inProjectView = useLayoutStore.getState().projectView;
   let cwd: string | undefined;
   const activeTab = ws.tabs.find((t) => t.id === ws.activeTabId);
   if (activeTab) {
@@ -1417,6 +1422,21 @@ export async function addTabInheritingCwd(workspaceId: string) {
     } else if (activeTab.cwd && activeTab.cwd !== "~") {
       cwd = activeTab.cwd;
     }
+  }
+  if (inProjectView) {
+    if (useWorkspaceStore.getState().activeWorkspaceId !== ws.id ||
+        !useLayoutStore.getState().projectView) return;
+    const project = projectFor(useProjectStore.getState().projects, ws);
+    const binding = project?.bindings.find((b) => matchesBinding(b, ws));
+    if (project && binding) {
+      await openProjectTab({
+        projectId: project.id, name: project.name, hostId: hostOf(ws), workspaceId,
+        cwd: cwd ?? binding.rootCwd,
+      }).catch((error) => projectError(error, ws));
+      return;
+    }
+    mutateTab(ws, () => store.addTab(workspaceId, undefined, cwd ?? "~"));
+    return;
   }
   store.addTab(workspaceId, undefined, cwd);
 }

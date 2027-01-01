@@ -17,7 +17,6 @@ export function navigateToPane(
   paneId: string
 ): void {
   const store = useWorkspaceStore.getState();
-  store.setActiveWorkspace(workspaceId);
   store.setActiveTab(workspaceId, tabId);
   store.setActivePane(workspaceId, tabId, paneId);
   const tab = useWorkspaceStore

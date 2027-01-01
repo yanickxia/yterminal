@@ -367,6 +367,7 @@ pub async fn run_daemon(
                 "control_lease_v1".into(),
                 "maintenance_v1".into(),
                 CAP_PANE_RUNTIME.into(),
+                "validate_directory_v1".into(),
             ],
         },
         repository,
@@ -665,6 +666,7 @@ fn is_concurrent_request(request: &RequestBody) -> bool {
             | RequestBody::ResolveAgentSession { .. }
             | RequestBody::GitStatus { .. }
             | RequestBody::GitDiff { .. }
+            | RequestBody::ValidateDirectory { .. }
             | RequestBody::PathIsFile { .. }
             | RequestBody::ReadTextFile { .. }
     )
@@ -932,6 +934,13 @@ async fn handle_request(
                 .map_err(host_task_error)?
                 .map_err(|error| RemoteError::new("git_diff_failed", error))?;
             Ok(ResponseBody::Text { text })
+        }
+        RequestBody::ValidateDirectory { path } => {
+            tokio::task::spawn_blocking(move || host_services::validate_directory(&path))
+                .await
+                .map_err(host_task_error)?
+                .map_err(|error| RemoteError::new("invalid_directory", error))?;
+            Ok(ResponseBody::Ack)
         }
         RequestBody::PathIsFile { path } => {
             let value = tokio::task::spawn_blocking(move || host_services::path_is_file(&path))

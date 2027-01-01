@@ -51,7 +51,7 @@ function configuredDefaultCwd(): string {
   return defaultCwd();
 }
 
-function makeTab(name: string, cwd?: string): Tab {
+export function makeTab(name: string, cwd?: string): Tab {
   // An explicit cwd is authoritative. The default-cwd setting is only a
   // fallback for brand new workspaces or cases where no active pane can supply
   // a directory. This keeps cwd inheritance scoped to the current workspace.
@@ -87,10 +87,10 @@ function makeFileTab(file: TabFile): Tab {
   };
 }
 
-function makeWorkspace(name: string, hostId = "local"): Workspace {
+export function makeWorkspace(name: string, hostId = "local", cwd?: string): Workspace {
   // A client-local fixed default path is meaningless on another machine.
-  // New remote workspaces always begin at the remote account's home.
-  const firstTab = makeTab("shell", hostId === "local" ? undefined : "~");
+  // Project roots are explicit paths resolved by the target agent.
+  const firstTab = makeTab("shell", cwd ?? (hostId === "local" ? undefined : "~"));
   return {
     id: uid("ws"),
     hostId,
@@ -103,6 +103,10 @@ function makeWorkspace(name: string, hostId = "local"): Workspace {
 interface WorkspaceState {
   workspaces: Workspace[];
   activeWorkspaceId: string | null;
+  // An unbound project has no active terminal. Keep the previous real workspace
+  // for switching back to By Host, without sending input to it in the meantime.
+  emptyProject: { id: string; previousWorkspaceId: string | null } | null;
+  setEmptyProject: (id: string | null) => void;
 
   // ---- workspace ops ----
   addWorkspace: (name?: string) => void;
@@ -474,7 +478,7 @@ function togglePinAndReorder<T extends { id: string; pinned?: boolean }>(
 
 /** Replace one host's workspaces with its owner snapshot, keeping local order. */
 function projectSnapshot(
-  state: Pick<WorkspaceState, "workspaces" | "activeWorkspaceId">,
+  state: Pick<WorkspaceState, "workspaces" | "activeWorkspaceId" | "emptyProject">,
   hostId: string,
   documents: WorkspaceDocument[]
 ): Pick<WorkspaceState, "workspaces" | "activeWorkspaceId"> {
@@ -502,10 +506,10 @@ function projectSnapshot(
     workspaces.some((workspace) => workspace.id === state.activeWorkspaceId)
       ? state.activeWorkspaceId
       : (workspaces[0]?.id ?? null);
-  return { workspaces, activeWorkspaceId };
+  return { workspaces, activeWorkspaceId: state.emptyProject ? null : activeWorkspaceId };
 }
 
-type PersistedWorkspaceState = Pick<WorkspaceState, "workspaces" | "activeWorkspaceId">;
+type PersistedWorkspaceState = Pick<WorkspaceState, "workspaces" | "activeWorkspaceId" | "emptyProject">;
 
 const PERSIST_DELAY_MS = 500;
 let pendingPersist:
@@ -569,6 +573,19 @@ export const useWorkspaceStore = create<WorkspaceState>()(
     (set, get) => ({
       workspaces: [],
       activeWorkspaceId: null,
+      emptyProject: null,
+      setEmptyProject: (id) =>
+        set((s) => {
+          const previousWorkspaceId = s.emptyProject?.previousWorkspaceId ?? s.activeWorkspaceId;
+          if (id) return { emptyProject: { id, previousWorkspaceId }, activeWorkspaceId: null };
+          if (!s.emptyProject) return s;
+          return {
+            emptyProject: null,
+            activeWorkspaceId: s.workspaces.some((w) => w.id === previousWorkspaceId)
+              ? previousWorkspaceId
+              : s.workspaces[0]?.id ?? null,
+          };
+        }),
 
       addWorkspace: (name) => {
         const count = get().workspaces.length + 1;
@@ -576,6 +593,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         set((s) => ({
           workspaces: [...s.workspaces, ws],
           activeWorkspaceId: ws.id,
+          emptyProject: null,
         }));
         queueCreateWorkspace(ws);
       },
@@ -588,6 +606,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         set((state) => ({
           workspaces: [...state.workspaces, ws],
           activeWorkspaceId: ws.id,
+          emptyProject: null,
         }));
         queueCreateWorkspace(ws);
       },
@@ -626,7 +645,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       },
 
       setActiveWorkspace: (id) => {
-        if (get().activeWorkspaceId !== id) set({ activeWorkspaceId: id });
+        if (get().activeWorkspaceId !== id) set({ activeWorkspaceId: id, emptyProject: null });
       },
       reorderWorkspace: (fromId, anchorId, side) =>
         set((s) => {
@@ -855,13 +874,18 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       },
 
       setActiveTab: (workspaceId, tabId) => {
-        const workspace = get().workspaces.find((w) => w.id === workspaceId);
-        if (!workspace || workspace.activeTabId === tabId) return;
-        set((s) => ({
-          workspaces: s.workspaces.map((w) =>
-            w.id === workspaceId ? { ...w, activeTabId: tabId } : w
-          ),
-        }));
+        const { workspaces, activeWorkspaceId } = get();
+        const target = workspaces.find((w) => w.id === workspaceId);
+        if (!target?.tabs.some((t) => t.id === tabId)) return;
+        if (target.activeTabId === tabId) {
+          if (activeWorkspaceId !== workspaceId) get().setActiveWorkspace(workspaceId);
+          return;
+        }
+        set({
+          activeWorkspaceId: workspaceId,
+          emptyProject: null,
+          workspaces: workspaces.map((w) => w === target ? { ...w, activeTabId: tabId } : w),
+        });
       },
 
       reorderTab: (workspaceId, fromId, anchorId, side) => {
@@ -1150,7 +1174,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         if (index < 0) {
           set({
             workspaces: [...state.workspaces, merged],
-            activeWorkspaceId: state.activeWorkspaceId ?? merged.id,
+            activeWorkspaceId: state.emptyProject ? null : state.activeWorkspaceId ?? merged.id,
           });
           return;
         }
@@ -1182,6 +1206,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       partialize: (s) => ({
         workspaces: s.workspaces,
         activeWorkspaceId: s.activeWorkspaceId,
+        emptyProject: s.emptyProject,
       }),
       // v1 (flat tabs, no pane tree) -> v2: rebuild tabs with a single leaf.
       // v2 -> v3: PaneLeaf.agent is additive/optional; nothing to rewrite.
@@ -1233,6 +1258,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
 /** Ensure there is always at least one workspace on first launch. */
 export function ensureSeedWorkspace() {
   const s = useWorkspaceStore.getState();
+  if (s.emptyProject) return;
   const local = s.workspaces.filter(
     (workspace) => (workspace.hostId ?? "local") === "local"
   );

@@ -1,4 +1,7 @@
 import { useMemo, useState } from "react";
+import { useLayoutStore } from "../stores/layout-store";
+import { useProjectStore } from "../stores/project-store";
+import { projectFor } from "../lib/projects";
 import { useWorkspaceStore } from "../stores/workspace-store";
 import { useAgentPtyStore } from "../stores/agent-pty-store";
 import { usePaneRuntimeView } from "../stores/pane-runtime-store";
@@ -21,6 +24,8 @@ export function AgentsSidebar({ hostLabels }: { hostLabels: ReadonlyMap<string, 
   const workspaces = useWorkspaceStore((s) => s.workspaces);
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
   const observations = useAgentPtyStore((s) => s.observations);
+  const projects = useProjectStore((s) => s.projects);
+  const projectView = useLayoutStore((s) => s.projectView);
   const hostRuntime = useHostStore((s) => s.runtime);
   const [collapsed, setCollapsed] = useState(false);
   const [filter, setFilter] = useState<Filter>("all");
@@ -106,7 +111,7 @@ export function AgentsSidebar({ hostLabels }: { hostLabels: ReadonlyMap<string, 
                 ) : (
                   <span className="agents-sidebar-name">{entry.agentName ?? `${kind} · ${entry.tabName}`}</span>
                 )}
-                <span className="agents-sidebar-location">{entry.workspaceName} / {hostLabels.get(entry.hostId) ?? "Remote"}</span>
+                <span className="agents-sidebar-location">{(projectView && projectFor(projects, workspace)?.name) || entry.workspaceName} / {hostLabels.get(entry.hostId) ?? "Remote"}</span>
               </span>
               <span className={`agents-sidebar-state ${state}`}><span className="agents-sidebar-dot" />{connected ? stateLabel[state] : "Offline"}</span>
             </>;

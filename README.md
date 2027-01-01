@@ -40,6 +40,29 @@ drag-and-drop reordering.
   on another macOS/Linux machine through one persistent system OpenSSH channel.
   Closing either GUI or losing the network does not stop the remote work.
 
+## Group tabs by project
+
+Use **By Project** in the sidebar to keep terminals from several hosts together.
+Choose **+** beside **Projects**, enter a name and press Enter. The project
+stays empty until you choose **Open first tab** or press **⌘T** and select
+a host and working directory. You can also pick a host while creating the
+project to start a shell immediately. To use an existing workspace, right-click
+it in **By Host** and choose **Add to Project**.
+
+- **+** in the tab bar opens a shell on the active host in the current directory.
+  Use **⌘T** on macOS or **Ctrl+Shift+T** on Linux and Windows.
+- **⌄** opens a tab on a chosen host in its saved project directory. On first
+  use, link an unassigned workspace or create one. The target host resolves
+  `~`. Each tab shows its host and splits stay on that same machine.
+- Right-click a project to change its name or starting directories, unlink a
+  workspace or remove the project. Unlinked workspaces keep their sessions.
+  Closing a tab still closes its shells on the owning machine.
+
+A project links up to one workspace per host. Each workspace belongs to at
+most one project and contributes all its tabs. The grouping, tab order and
+last selection are saved on this client. Other clients see the underlying
+workspaces and shared tabs. **By Host** remains the default.
+
 ## Docker Web
 
 ![Docker Web workspace with a highlighted search match in worker logs and queue status in a second pane](docs/screenshots/docker-web.webp)

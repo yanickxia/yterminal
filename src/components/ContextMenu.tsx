@@ -5,6 +5,7 @@ export type MenuItem =
   | { separator: true }
   | {
       label: string;
+      detail?: string;
       onClick: () => void;
       disabled?: boolean;
       danger?: boolean;
@@ -53,8 +54,8 @@ export function ContextMenu({
     function onClickAway(e: MouseEvent) {
       if (!ref.current?.contains(e.target as Node)) onClose();
     }
-    function onScroll() {
-      onClose();
+    function onScroll(e: WheelEvent) {
+      if (!ref.current?.contains(e.target as Node)) onClose();
     }
     window.addEventListener("keydown", onKey);
     // capture phase so we beat React's synthetic onClick on items underneath
@@ -96,6 +97,7 @@ export function ContextMenu({
             }}
           >
             {it.label}
+            {it.detail && <small className="ctx-detail">{it.detail}</small>}
           </button>
         )
       )}
