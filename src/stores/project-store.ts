@@ -3,12 +3,17 @@ import { persist } from "zustand/middleware";
 import {
   adjacentTab,
   matchesBinding,
+  migrateProjects,
   projectFor,
   projectTarget,
   reconcileProjects,
+  tabKey,
+  unassignedWorkspaces,
+  withoutWorkspace,
   type Project,
   type ProjectBinding,
 } from "../lib/projects";
+import type { Workspace } from "../lib/types";
 import { uid } from "../lib/uid";
 import { useLayoutStore } from "./layout-store";
 import { useWorkspaceStore } from "./workspace-store";
@@ -16,10 +21,26 @@ import { useWorkspaceStore } from "./workspace-store";
 interface ProjectState {
   projects: Project[];
   createEmpty: (name: string) => void;
-  link: (projectId: string | undefined, name: string, binding: ProjectBinding) => void;
-  edit: (id: string, patch: Partial<Pick<Project, "name" | "order">>) => void;
-  unlink: (id: string, hostId: string) => void;
+  assign: (
+    projectId: string | undefined,
+    name: string,
+    binding: ProjectBinding,
+    tabId: string,
+  ) => void;
+  edit: (id: string, patch: Partial<Pick<Project, "name" | "bindings">>) => void;
+  reorder: (id: string, keys: string[]) => void;
+  unassign: (id: string, key: string) => void;
+  unlink: (id: string, binding: ProjectBinding) => void;
   remove: (id: string) => void;
+}
+
+function newProject(name: string): Project {
+  if (!name.trim()) throw new Error("Enter a project name.");
+  return { id: uid("project"), name: name.trim(), bindings: [], order: [] };
+}
+
+function withoutTab(p: Project, key: string) {
+  return p.order.includes(key) ? { ...p, order: p.order.filter((id) => id !== key) } : p;
 }
 
 export const useProjectStore = create<ProjectState>()(
@@ -27,57 +48,56 @@ export const useProjectStore = create<ProjectState>()(
     (set) => ({
       projects: [],
       createEmpty: (name) => {
-        if (!name.trim()) throw new Error("Enter a project name.");
-        const project: Project = { id: uid("project"), name: name.trim(), bindings: [], order: [] };
+        const project = newProject(name);
         set(({ projects }) => ({ projects: [...projects, project] }));
         selectProject(project);
       },
-      link: (id, name, binding) =>
+      assign: (id, name, binding, tabId) =>
         set(({ projects }) => {
-          const { workspaces } = useWorkspaceStore.getState();
-          const w = workspaces.find((w) => matchesBinding(binding, w));
-          if (!w) throw new Error("Workspace no longer available.");
-          const existing = projects.find((p) => p.id === id);
-          const owner = projectFor(projects, w);
-          if (id && !existing) throw new Error("Project no longer available.");
-          if (owner && owner !== existing)
-            throw new Error("Workspace already belongs to " + owner.name);
-          const current = existing?.bindings.find((b) => b.hostId === binding.hostId);
-          if (
-            current &&
-            !matchesBinding(current, w) &&
-            workspaces.some((ws) => matchesBinding(current, ws))
-          ) {
-            throw new Error("This host is already linked. Unlink its workspace first.");
-          }
-          const next = existing
-            ? projects.map((p) =>
-                p !== existing
-                  ? p
-                  : {
-                      ...p,
-                      bindings: current
-                        ? p.bindings.map((b) => (b === current ? binding : b))
-                        : [...p.bindings, binding],
-                    },
-              )
-            : [...projects, { id: uid("project"), name, bindings: [binding], order: [] }];
-          return { projects: reconcileProjects(next, workspaces, null) };
+          const w = useWorkspaceStore.getState().workspaces.find((w) => matchesBinding(binding, w));
+          if (!w?.tabs.some((t) => t.id === tabId)) throw new Error("Tab no longer available.");
+          const target = id ? projects.find((p) => p.id === id) : newProject(name);
+          if (!target) throw new Error("Project no longer available.");
+          const key = tabKey(w, tabId);
+          const all = id ? projects : [...projects, target];
+          return {
+            projects: all.map((p) => {
+              if (p !== target) return withoutTab(p, key);
+              const known = p.bindings.some((b) => matchesBinding(b, w));
+              return {
+                ...p,
+                bindings: known ? p.bindings : [...p.bindings, binding],
+                order: p.order.includes(key) ? p.order : [...p.order, key],
+                lastTab: key,
+              };
+            }),
+          };
         }),
       edit: (id, patch) =>
         set(({ projects }) => ({
           projects: projects.map((p) => (p.id === id ? { ...p, ...patch } : p)),
         })),
-      unlink: (id, hostId) =>
+      reorder: (id, keys) =>
         set(({ projects }) => ({
-          projects: projects.map((p) =>
-            p.id !== id
-              ? p
-              : {
-                  ...p,
-                  bindings: p.bindings.filter((b) => b.hostId !== hostId),
-                },
-          ),
+          projects: projects.map((p) => {
+            if (p.id !== id) return p;
+            const visible = new Set(keys);
+            if (visible.size !== keys.length) return p;
+            const sorted = keys.filter((key) => p.order.includes(key));
+            let index = 0;
+            return {
+              ...p,
+              order: p.order.map((key) => (visible.has(key) ? sorted[index++] : key)),
+            };
+          }),
+        })),
+      unassign: (id, key) =>
+        set(({ projects }) => ({
+          projects: projects.map((p) => (p.id === id ? withoutTab(p, key) : p)),
+        })),
+      unlink: (id, binding) =>
+        set(({ projects }) => ({
+          projects: projects.map((p) => (p.id === id ? withoutWorkspace(p, binding) : p)),
         })),
       remove: (id) => {
         const ws = useWorkspaceStore.getState();
@@ -85,13 +105,22 @@ export const useProjectStore = create<ProjectState>()(
         set(({ projects }) => ({ projects: projects.filter((p) => p.id !== id) }));
       },
     }),
-    { name: "yterminal.projects", version: 1 },
+    {
+      name: "yterminal.projects",
+      version: 2,
+      migrate: (state) => ({
+        projects: migrateProjects(
+          (state as ProjectState).projects,
+          useWorkspaceStore.getState().workspaces,
+        ),
+      }),
+    },
   ),
 );
 
 export type ProjectDialog =
   | { type: "create" }
-  | { type: "assign"; workspaceId: string }
+  | { type: "assign"; workspaceId: string; tabId: string }
   | { type: "link"; projectId: string; hostId?: string }
   | { type: "settings"; projectId: string }
   | { type: "control"; workspaceId: string }
@@ -104,26 +133,24 @@ export const useProjectUI = create<{
 
 export function selectProject(p: Project) {
   const store = useWorkspaceStore.getState();
-  if (!p.bindings.length) {
-    store.setEmptyProject(p.id);
-    return;
-  }
-  const { workspace, tab } = projectTarget(p, store.workspaces);
-  if (!workspace) useProjectUI.getState().show({ type: "settings", projectId: p.id });
-  else if (tab) store.setActiveTab(workspace.id, tab.id);
-  else store.setActiveWorkspace(workspace.id);
+  const target = projectTarget(p, store.workspaces);
+  if (target) store.setActiveTab(target.workspace.id, target.tab.id);
+  else store.setEmptyProject(p.id);
 }
 
-// Follow the real selection, including palette, agent jumps and daemon events.
-// An offline host keeps its cached workspace; missing members keep their bindings.
+export function selectUnassigned(w: Workspace) {
+  const store = useWorkspaceStore.getState();
+  if (w.activeTabId) store.setActiveTab(w.id, w.activeTabId);
+  else store.setActiveWorkspace(w.id);
+}
+
 export function observeProjects() {
-  // The view and project list live in separate caches. Recover a stale
-  // selection on startup and restore the real terminal when leaving By Project.
   function restoreWorkspace() {
     const ws = useWorkspaceStore.getState();
     if (!ws.emptyProject) return;
     const p = useProjectStore.getState().projects.find((p) => p.id === ws.emptyProject?.id);
-    if (!useLayoutStore.getState().projectView || !p || p.bindings.length) ws.setEmptyProject(null);
+    if (!useLayoutStore.getState().projectView || !p) ws.setEmptyProject(null);
+    else if (projectTarget(p, ws.workspaces)) selectProject(p);
   }
   restoreWorkspace();
   const stopLayout = useLayoutStore.subscribe((state, before) => {
@@ -133,22 +160,33 @@ export function observeProjects() {
     const { projects } = useProjectStore.getState();
     if (!projects.length) return;
     const active = before.workspaces.find((w) => w.id === before.activeWorkspaceId);
-    const p = projectFor(projects, active);
-    if (
-      active &&
-      p &&
+    const current = state.workspaces.find((w) => w.id === before.activeWorkspaceId);
+    const closed =
       useLayoutStore.getState().projectView &&
-      active.activeTabId &&
-      !state.workspaces.find((w) => w.id === active.id)?.tabs.some((t) => t.id === active.activeTabId)
-    ) {
-      const neighbor = adjacentTab(p, before.workspaces, state.workspaces, active);
-      if (neighbor) {
-        state.setActiveTab(neighbor.workspace.id, neighbor.tab.id);
-        return;
+      active?.activeTabId &&
+      !current?.tabs.some((t) => t.id === active.activeTabId);
+    const p = closed ? projectFor(projects, active) : undefined;
+    const neighbor = p && active && adjacentTab(p, before.workspaces, state.workspaces, active);
+    // The workspace's default fallback may be a sibling belonging to another project.
+    const selected = state.activeWorkspace();
+    const key = closed
+      ? neighbor?.id
+      : selected?.activeTabId
+        ? tabKey(selected, selected.activeTabId)
+        : undefined;
+    const next = reconcileProjects(projects, before.workspaces, state.workspaces, key);
+    if (next !== projects) useProjectStore.setState({ projects: next });
+    if (state.emptyProject) {
+      restoreWorkspace();
+    } else if (closed && active) {
+      if (p) {
+        if (neighbor) state.setActiveTab(neighbor.workspace.id, neighbor.tab.id);
+        else state.setEmptyProject(p.id);
+      } else if (current && projectFor(next, current)) {
+        const [loose] = unassignedWorkspaces(next, [current]);
+        if (loose) selectUnassigned(loose);
       }
     }
-    const next = reconcileProjects(projects, state.workspaces, state.activeWorkspaceId);
-    if (next !== projects) useProjectStore.setState({ projects: next });
   });
   return () => {
     stopLayout();

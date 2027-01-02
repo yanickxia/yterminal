@@ -54,7 +54,7 @@ export function WorkspacePalette({
           workspaceId: w.id,
           tabId: t.id,
           workspaceName: projectView
-            ? [projectFor(projects, w)?.name, projectHost(hosts, hostOf(w)).name, w.name]
+            ? [projectFor(projects, w, t.id)?.name, projectHost(hosts, hostOf(w)).name, w.name]
                 .filter((label, i, all) => label && all.indexOf(label) === i).join(" · ")
             : w.name,
           tabName: tabDisplayName(t, titles[t.activePaneId], autoTabTitle),

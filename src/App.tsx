@@ -4,8 +4,8 @@ import { useWorkspaceStore, ensureSeedWorkspace } from "./stores/workspace-store
 import { useSettingsStore } from "./stores/settings-store";
 import { usePaneRuntimeStore } from "./stores/pane-runtime-store";
 import { ProjectDialog } from "./components/ProjectDialog";
-import { observeProjects, selectProject, useProjectStore, useProjectUI } from "./stores/project-store";
-import { projectFor, projectTabs, workspaceTabs } from "./lib/projects";
+import { observeProjects, selectProject, selectUnassigned, useProjectStore, useProjectUI } from "./stores/project-store";
+import { projectFor, visibleTabEntries, unassignedWorkspaces } from "./lib/projects";
 import { mutateTab } from "./lib/project-actions";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { TabBar } from "./components/TabBar";
@@ -262,7 +262,7 @@ export default function App() {
   const activeCwd = projectView && activeTab && findLeaf(activeTab.root, activeTab.activePaneId)?.cwd;
   const project = projectView ? projectFor(projects, ws) : undefined;
   const members = useWorkspaceStore((s) => project ? s.workspaces : null);
-  const visibleTabs = project && members ? projectTabs(project, members) : ws ? workspaceTabs(ws) : [];
+  const visibleTabs = ws ? visibleTabEntries(projects, members ?? [ws], ws, projectView) : [];
 
   // keyboard shortcuts: split / close pane
   useEffect(() => {
@@ -319,10 +319,10 @@ export default function App() {
           // Projects precede unassigned workspaces in the project sidebar.
           if (projectView) {
             const p = projects[sc.n - 1];
-            const loose = workspaces.filter((w) => !projectFor(projects, w))[sc.n - 1 - projects.length];
+            const loose = unassignedWorkspaces(projects, workspaces)[sc.n - 1 - projects.length];
             if (p || loose) consume();
             if (p) selectProject(p);
-            else if (loose) store.setActiveWorkspace(loose.id);
+            else if (loose) selectUnassigned(loose);
             return;
           }
           const target = workspaces[sc.n - 1];
@@ -335,8 +335,7 @@ export default function App() {
         case "switchTab": {
           // A project tab can belong to another workspace.
           if (!ws) return;
-          const active = projectView ? projectFor(projects, ws) : undefined;
-          const target = (active ? projectTabs(active, workspaces) : workspaceTabs(ws))[sc.n - 1];
+          const target = visibleTabEntries(projects, workspaces, ws, projectView)[sc.n - 1];
           if (target) {
             consume();
             store.setActiveTab(target.workspace.id, target.tab.id);
@@ -537,7 +536,7 @@ export default function App() {
                   />
                 )}
             </div>
-            <WorkspaceStatusBar onOpenOverview={() => setOverviewOpen(true)} />
+            <WorkspaceStatusBar entries={visibleTabs} onOpenOverview={() => setOverviewOpen(true)} />
           </>
         ) : (
           <div className="empty">

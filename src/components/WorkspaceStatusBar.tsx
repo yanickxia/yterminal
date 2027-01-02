@@ -1,7 +1,7 @@
 import { workspaceNavigationCopy } from "../lib/workspace-navigation-copy";
 import { useLayoutStore } from "../stores/layout-store";
 import { useGitStore } from "../stores/git-store";
-import { hostOf } from "../lib/projects";
+import { hostOf, type TabEntry } from "../lib/projects";
 import { projectHost, useProjectHosts } from "../lib/project-hosts";
 import { findLeaf } from "../lib/pane-tree";
 import { useWorkspaceStore } from "../stores/workspace-store";
@@ -34,15 +34,19 @@ const STATE_WORD: Record<AgentRunState, string> = {
   attention: "waiting for you",
 };
 
-export function WorkspaceStatusBar({ onOpenOverview }: { onOpenOverview: () => void }) {
+export function WorkspaceStatusBar({ entries, onOpenOverview }: { entries: TabEntry[]; onOpenOverview: () => void }) {
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
   const workspaces = useWorkspaceStore((s) => s.workspaces);
   const observations = useAgentPtyStore((s) => s.observations);
   const runtime = usePaneRuntimeView();
 
   const workspace = workspaces.find((w) => w.id === activeWorkspaceId);
-  const summary = workspaceAgentSummary(workspace, observations, runtime);
   const projectView = useLayoutStore((s) => s.projectView);
+  const summary = workspaceAgentSummary(
+    projectView && workspace ? { ...workspace, tabs: entries.map((entry) => entry.tab) } : workspace,
+    observations,
+    runtime,
+  );
   const hosts = useProjectHosts();
   const git = useGitStore();
   if (!workspace || (!projectView && summary.total === 0)) return null;
@@ -57,7 +61,8 @@ export function WorkspaceStatusBar({ onOpenOverview }: { onOpenOverview: () => v
     git.status.branch;
 
   function jumpTo(tabId: string, paneId: string) {
-    if (workspace) navigateToPane(workspace.id, tabId, paneId);
+    const owner = entries.find(({ tab }) => tab.id === tabId && findLeaf(tab.root, paneId));
+    if (owner) navigateToPane(owner.workspace.id, tabId, paneId);
   }
 
   return (
@@ -69,6 +74,7 @@ export function WorkspaceStatusBar({ onOpenOverview }: { onOpenOverview: () => v
             {host.name}
             {host.status !== "online" && " · Offline"}
           </span>
+          <span className="project-workspace" title={workspace.name}>{workspace.name}</span>
           {cwd && (
             <span className="project-path" title={cwd}>
               <bdi dir="ltr">{cwd}</bdi>

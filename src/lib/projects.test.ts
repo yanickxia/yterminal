@@ -25,12 +25,37 @@ vi.mock("./workspace-sync", () => ({
   queueDeleteWorkspace: vi.fn(),
 }));
 
-import { flushWorkspacePersistence, ensureSeedWorkspace, makeTab, makeWorkspace, useWorkspaceStore } from "../stores/workspace-store";
+import {
+  flushWorkspacePersistence,
+  ensureSeedWorkspace,
+  makeTab,
+  makeWorkspace,
+  useWorkspaceStore,
+} from "../stores/workspace-store";
 import { useLayoutStore } from "../stores/layout-store";
-import { observeProjects, selectProject, useProjectStore } from "../stores/project-store";
+import {
+  observeProjects,
+  selectProject,
+  selectUnassigned,
+  useProjectStore,
+} from "../stores/project-store";
 import { HostRequestError } from "./host-transport";
-import { openProjectTab, resolveProjectCwd } from "./project-actions";
-import { hostOf, projectFor, projectTabs, projectTarget, tabKey } from "./projects";
+import {
+  openFileInView,
+  openProjectTab,
+  resolveProjectCwd,
+  uncategorizedWorkspace,
+} from "./project-actions";
+import {
+  groupWorkspaces,
+  hostOf,
+  projectFor,
+  projectTabs,
+  projectTarget,
+  tabKey,
+  unassignedWorkspaces,
+  visibleTabEntries,
+} from "./projects";
 import { toWorkspaceDocument } from "./workspace-protocol";
 import { queueCreateWorkspace, queueWorkspaceOperation, requireHost } from "./workspace-sync";
 
@@ -69,8 +94,8 @@ beforeEach(() => {
   useProjectStore.setState({ projects: [] });
   useLayoutStore.getState().setProjectView(true);
   const stop = observeProjects();
-  store().link(undefined, "My project", binding(local));
-  store().link(project().id, "", binding(remote));
+  store().assign(undefined, "My project", binding(local), local.activeTabId!);
+  store().assign(project().id, "", binding(remote), remote.activeTabId!);
   vi.mocked(requireHost).mockResolvedValue(host());
   return stop;
 });
@@ -114,11 +139,13 @@ describe("project navigation", () => {
     expect(ws().emptyProject).toBeNull();
   });
 
-  it("links by owner and workspace ID, never name, and enforces unique memberships", () => {
+  it("identifies tabs by owner, workspace and tab ID, never name", () => {
     expect(projectFor(store().projects, unassigned)).toBeUndefined();
     expect(projectFor(store().projects, { ...local, hostId: "desk" })).toBeUndefined();
-    expect(() => store().link(project().id, "", binding(unassigned))).toThrow(/already linked/);
-    expect(() => store().link(undefined, "Duplicate", binding(remote))).toThrow(/already belongs/);
+    expect(projectFor(store().projects, remote, local.activeTabId)).toBeUndefined();
+    expect(() => store().assign(undefined, "Missing", binding(remote), "missing")).toThrow(
+      /Tab no longer/,
+    );
     expect(projectTabs(project(), ws().workspaces).map((t) => t.workspace.id)).toEqual([
       local.id,
       remote.id,
@@ -138,15 +165,24 @@ describe("project navigation", () => {
     expect(queueWorkspaceOperation).not.toHaveBeenCalled();
   });
 
-  it("keeps mixed tab order on snapshot, appends new tabs and never sends a shared reorder", () => {
+  it("keeps mixed tab order on snapshot without absorbing new tabs or sending a shared reorder", () => {
     const first = tabKey(remote, remote.activeTabId!);
-    store().edit(project().id, { order: [first, tabKey(local, local.activeTabId!)] });
+    store().reorder(project().id, [first, tabKey(local, local.activeTabId!)]);
     const snapshot = toWorkspaceDocument(remote);
     snapshot.tabs.push(makeTab("added", "/linux/repo"));
     ws().applyAgentSnapshot("desk", [snapshot]);
     const tabs = projectTabs(project(), ws().workspaces);
-    expect(tabs.map((e) => e.workspace.id)).toEqual([remote.id, local.id, remote.id]);
-    expect(tabs[2].tab.name).toBe("added");
+    expect(tabs.map((e) => e.workspace.id)).toEqual([remote.id, local.id]);
+    const [loose] = unassignedWorkspaces(store().projects, ws().workspaces);
+    expect(loose.tabs.map((t) => t.name)).toEqual(["added"]);
+    selectUnassigned(loose);
+    expect(ws().activeWorkspace()?.activeTabId).toBe(snapshot.tabs[1].id);
+    expect(
+      visibleTabEntries(store().projects, ws().workspaces, ws().activeWorkspace()!, true),
+    ).toHaveLength(1);
+    expect(
+      visibleTabEntries(store().projects, ws().workspaces, ws().activeWorkspace()!, false),
+    ).toHaveLength(2);
     expect(project().order[0]).toBe(first);
     expect(queueWorkspaceOperation).not.toHaveBeenCalled();
     expect(JSON.stringify(toWorkspaceDocument(remote))).not.toContain("rootCwd");
@@ -157,7 +193,9 @@ describe("project navigation", () => {
     expect(ws().activeWorkspaceId).toBe(remote.id);
     ws().closePane(remote.id, remote.activeTabId!, remote.tabs[0].activePaneId);
     expect(projectTabs(project(), ws().workspaces)).toHaveLength(0);
-    expect(projectTarget(project(), ws().workspaces).workspace.id).toBe(remote.id);
+    expect(projectTarget(project(), ws().workspaces)).toBeUndefined();
+    expect(project().order).toEqual([]);
+    expect(ws().emptyProject?.id).toBe(project().id);
     expect(project().bindings).toHaveLength(2);
     expect(ws().workspaces).toHaveLength(3);
   });
@@ -182,7 +220,7 @@ describe("project navigation", () => {
     expect(ws().activeWorkspaceId).toBe(local.id);
     vi.clearAllMocks();
     const before = ws().workspaces;
-    store().unlink(project().id, "desk");
+    store().unlink(project().id, binding(remote));
     expect(projectFor(store().projects, remote)).toBeUndefined();
     store().remove(project().id);
     expect(ws().workspaces).toBe(before);
@@ -193,9 +231,130 @@ describe("project navigation", () => {
     ws().removeAgentWorkspace("desk", remote.id);
     expect(project().bindings).toHaveLength(2);
     expect(projectFor(store().projects, unassigned)).toBeUndefined();
-    store().link(project().id, "", binding(unassigned));
-    expect(project().bindings).toHaveLength(2);
+    store().assign(project().id, "", binding(unassigned), unassigned.activeTabId!);
+    expect(project().bindings).toHaveLength(3);
     expect(projectFor(store().projects, unassigned)).toBe(project());
+  });
+  it("moves just one tab, leaving unrelated and unassigned tabs in the same workspace", () => {
+    ws().addTab(local.id, "second");
+    const second = ws().activeWorkspace()!.activeTabId!;
+    ws().addTab(local.id, "third");
+    const third = ws().activeWorkspace()!.activeTabId!;
+    vi.clearAllMocks();
+    store().assign(undefined, "Second", binding(local), second);
+    const other = store().projects[1];
+    expect(projectFor(store().projects, local, second)).toBe(other);
+    expect(projectFor(store().projects, local, third)).toBeUndefined();
+    expect(projectFor(store().projects, local)).toBe(project());
+    selectProject(other);
+    expect(ws().activeWorkspace()?.activeTabId).toBe(second);
+    store().assign(project().id, "", binding(local), second);
+    expect(store().projects[1].order).toEqual([]);
+    expect(project().order).toHaveLength(3);
+    store().unassign(project().id, tabKey(local, second));
+    expect(projectFor(store().projects, local, second)).toBeUndefined();
+    expect(project().order).toHaveLength(2);
+    expect(ws().activeWorkspace()?.tabs).toHaveLength(3);
+    expect(queueWorkspaceOperation).not.toHaveBeenCalled();
+  });
+
+  it("shares one host across multiple workspaces with independent settings and unlink", () => {
+    store().assign(
+      project().id,
+      "",
+      { ...binding(unassigned), rootCwd: "/other" },
+      unassigned.activeTabId!,
+    );
+    expect(project().order).toHaveLength(3);
+    expect(project().bindings.map((b) => b.rootCwd)).toEqual(["~/repo", "~/repo", "/other"]);
+    store().unlink(project().id, binding(remote));
+    expect(projectFor(store().projects, remote)).toBeUndefined();
+    expect(projectFor(store().projects, unassigned)).toBe(project());
+    expect(project().order).toHaveLength(2);
+  });
+
+  it("keeps the project empty after its last tab closes alongside unassigned siblings", () => {
+    store().unlink(project().id, binding(remote));
+    ws().addTab(local.id, "loose");
+    const loose = ws().activeWorkspace()!.activeTabId;
+    selectProject(project());
+    ws().removeTab(local.id, local.activeTabId!);
+    expect(ws().emptyProject?.id).toBe(project().id);
+    expect(ws().activeWorkspace()).toBeUndefined();
+    useLayoutStore.getState().setProjectView(false);
+    expect(ws().activeWorkspace()?.activeTabId).toBe(loose);
+  });
+
+  it("limits badge inputs to each group's own panes, including two projects in the same workspace", () => {
+    ws().addTab(local.id, "second");
+    const second = ws().activeWorkspace()!.activeTabId!;
+    store().assign(undefined, "Two", binding(local), second);
+    ws().addTab(local.id, "unassigned");
+    const w = ws().activeWorkspace()!;
+    const groups = groupWorkspaces(store().projects, [w]);
+    expect(groups.get(project().id)?.[0].tabs).toEqual(local.tabs);
+    expect(groups.get(store().projects[1].id)?.[0].tabs.map((t) => t.id)).toEqual([second]);
+    expect(groups.get(undefined)?.[0].tabs.map((t) => t.id)).toEqual([w.activeTabId]);
+  });
+
+  it("remembers the adjacent tab on close even if it is already the workspace fallback", () => {
+    ws().addTab(local.id, "middle");
+    const middle = ws().activeWorkspace()!.activeTabId!;
+    store().assign(project().id, "", binding(local), middle);
+    ws().addTab(local.id, "last");
+    const last = ws().activeWorkspace()!.activeTabId!;
+    store().assign(project().id, "", binding(local), last);
+    ws().setActiveTab(local.id, middle);
+    ws().removeTab(local.id, middle);
+    expect(ws().activeWorkspace()?.activeTabId).toBe(last);
+    ws().setActiveWorkspace(unassigned.id);
+    selectProject(project());
+    expect(ws().activeWorkspace()?.activeTabId).toBe(last);
+  });
+
+  it("stays in Unassigned when a hidden project tab is the workspace fallback", () => {
+    ws().addTab(local.id, "loose");
+    const loose = ws().activeWorkspace()!.activeTabId!;
+    ws().addTab(local.id, "to close");
+    const closing = ws().activeWorkspace()!.activeTabId!;
+    ws().addTab(local.id, "other project");
+    const other = ws().activeWorkspace()!.activeTabId!;
+    store().assign(undefined, "Other", binding(local), other);
+    ws().setActiveTab(local.id, closing);
+    ws().removeTab(local.id, closing);
+    expect(ws().activeWorkspace()?.activeTabId).toBe(loose);
+  });
+
+  it("migrates v1 workspace memberships once and preserves order, even for an uncached host", async () => {
+    const keys = [...project().order].reverse();
+    const legacy = { ...project(), order: keys, lastTab: keys[0] };
+    useWorkspaceStore.setState({ workspaces: [local] });
+    localStorage.setItem(
+      "yterminal.projects",
+      JSON.stringify({ version: 1, state: { projects: [legacy] } }),
+    );
+    await useProjectStore.persist.rehydrate();
+    expect(project().order).toEqual(keys);
+    store().reorder(project().id, [keys[1]]);
+    expect(project().order).toEqual(keys);
+    ws().applyAgentWorkspace("desk", toWorkspaceDocument(remote));
+    ws().addTab(local.id, "after migration");
+    await useProjectStore.persist.rehydrate();
+    expect(project().order).toEqual(keys);
+    expect(JSON.parse(localStorage.getItem("yterminal.projects")!).version).toBe(2);
+    expect(projectFor(store().projects, ws().activeWorkspace())).toBeUndefined();
+  });
+
+  it("scopes file viewer reuse to the current tab group", () => {
+    const file = { path: "/notes", language: "text", markdown: false };
+    const one = openFileInView(local.id, file);
+    expect(projectFor(store().projects, local, one)).toBe(project());
+    expect(openFileInView(local.id, file)).toBe(one);
+    ws().addTab(local.id, "unassigned");
+    const two = openFileInView(local.id, file);
+    expect(two).not.toBe(one);
+    expect(projectFor(store().projects, local, two)).toBeUndefined();
+    expect(openFileInView(local.id, file)).toBe(two);
   });
 });
 
@@ -245,7 +404,7 @@ describe("opening project tabs", () => {
   });
 
   it("creates exactly one first tab even with concurrent clicks", async () => {
-    store().unlink(project().id, "desk");
+    store().unlink(project().id, binding(remote));
     vi.mocked(queueCreateWorkspace).mockImplementation(async (w) => {
       expect(w.hostId).toBe("desk");
       expect(w.tabs).toHaveLength(1);
@@ -259,12 +418,68 @@ describe("opening project tabs", () => {
     expect(project().bindings).toHaveLength(2);
   });
 
-  it("links a pre-existing workspace without opening or replacing its tabs", async () => {
-    store().unlink(project().id, "desk");
-    await openProjectTab({ ...options(), workspaceId: remote.id, linkOnly: true });
+  it("assigns a pre-existing tab offline without opening or replacing its session", () => {
+    store().unlink(project().id, binding(remote));
+    store().assign(project().id, "", binding(remote), remote.activeTabId!);
+    expect(requireHost).not.toHaveBeenCalled();
+    selectProject(project());
     expect(ws().activeWorkspace()?.tabs).toBe(remote.tabs);
     expect(queueCreateWorkspace).not.toHaveBeenCalled();
     expect(queueWorkspaceOperation).not.toHaveBeenCalled();
+  });
+
+  it("puts only the fifth tab in the project when the chosen workspace already has four", async () => {
+    const doc = toWorkspaceDocument(unassigned);
+    doc.tabs.push(makeTab("2"), makeTab("3"), makeTab("4"));
+    ws().applyAgentWorkspace("desk", doc);
+    vi.mocked(queueWorkspaceOperation).mockImplementation(async (_id, op) => {
+      if (op.op !== "add_tab") throw new Error("wrong op");
+      doc.tabs.push(op.data.tab);
+      ws().applyAgentWorkspace("desk", doc);
+    });
+    store().createEmpty("chezmoi");
+    const id = store().projects[1].id;
+    await openProjectTab({ ...options(), projectId: id, workspaceId: unassigned.id });
+    const w = ws().activeWorkspace()!;
+    expect(w.tabs).toHaveLength(5);
+    expect(w.activeTabId).toBe(doc.tabs[4].id);
+    expect(store().projects[1].order).toEqual([tabKey(w, doc.tabs[4].id)]);
+    expect(unassignedWorkspaces(store().projects, [w])[0].tabs).toHaveLength(4);
+    expect(queueCreateWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("shares one special workspace per host across projects without adopting a namesake", async () => {
+    const namesake = makeWorkspace("Uncategorized", "desk");
+    ws().applyAgentWorkspace("desk", toWorkspaceDocument(namesake));
+    vi.mocked(queueCreateWorkspace).mockImplementation(async (w) => {
+      expect(w.name).toBe("Uncategorized");
+      expect(w.id).not.toBe(namesake.id);
+      ws().applyAgentWorkspace(hostOf(w), toWorkspaceDocument(w));
+    });
+    vi.mocked(queueWorkspaceOperation).mockImplementation(async (id, op, owner) => {
+      if (op.op !== "add_tab" || !owner) throw new Error("wrong op");
+      const w = uncategorizedWorkspace(ws().workspaces, owner)!;
+      expect(w.id).toBe(id);
+      const doc = toWorkspaceDocument(w);
+      doc.tabs.push(op.data.tab);
+      ws().applyAgentWorkspace(owner, doc);
+    });
+    store().createEmpty("second");
+    await Promise.all([
+      openProjectTab(options()),
+      openProjectTab({ ...options(), projectId: store().projects[1].id }),
+    ]);
+    const special = uncategorizedWorkspace(ws().workspaces, "desk")!;
+    expect(special.tabs).toHaveLength(2);
+    expect(
+      new Set(special.tabs.map((t) => projectFor(store().projects, special, t.id)?.name)),
+    ).toEqual(new Set(["My project", "second"]));
+    await openProjectTab(options());
+    expect(uncategorizedWorkspace(ws().workspaces, "desk")?.tabs).toHaveLength(3);
+    await openProjectTab({ ...options(), hostId: "local" });
+    expect(uncategorizedWorkspace(ws().workspaces, "local")?.tabs).toHaveLength(1);
+    expect(queueCreateWorkspace).toHaveBeenCalledTimes(2);
+    expect(queueWorkspaceOperation).toHaveBeenCalledTimes(2);
   });
 
   it("does not create or activate a fallback shell on offline and invalid paths", async () => {
@@ -280,7 +495,7 @@ describe("opening project tabs", () => {
   });
 
   it("leaves focus and project membership unchanged on denied creation or read-only mutation", async () => {
-    store().unlink(project().id, "desk");
+    store().unlink(project().id, binding(remote));
     vi.mocked(queueCreateWorkspace).mockRejectedValueOnce(new Error("creation denied"));
     await expect(openProjectTab(options())).rejects.toThrow("creation denied");
     vi.mocked(queueWorkspaceOperation).mockRejectedValueOnce(

@@ -2,8 +2,8 @@ import { useState, useRef, useEffect, type MouseEvent } from "react";
 import { useLayoutStore } from "../stores/layout-store";
 import { useProjectStore, useProjectUI } from "../stores/project-store";
 import { projectHost, useProjectHosts } from "../lib/project-hosts";
-import { hostOf, tabKey, type Project, type TabEntry } from "../lib/projects";
-import { chooseProjectHost, mutateTab, projectError } from "../lib/project-actions";
+import { hostOf, tabKey, projectFor, type Project, type TabEntry } from "../lib/projects";
+import { mutateTab, projectError } from "../lib/project-actions";
 import { reconnectRemoteHost } from "../lib/remote-host-manager";
 import { useHostStore } from "../stores/host-store";
 import { insertAtAnchor, useWorkspaceStore } from "../stores/workspace-store";
@@ -50,7 +50,7 @@ export function TabBar({
   const projectView = useLayoutStore((s) => s.projectView);
   const hosts = useProjectHosts();
   const show = useProjectUI((s) => s.show);
-  const edit = useProjectStore((s) => s.edit);
+  const { projects, reorder, unassign } = useProjectStore();
   const [picker, setPicker] = useState<{ x: number; y: number } | null>(null);
   const activeKey = workspace.activeTabId && tabKey(workspace, workspace.activeTabId);
   const activeRef = useRef<HTMLDivElement>(null);
@@ -109,11 +109,10 @@ export function TabBar({
   function hostItems(p: Project): MenuItem[] {
     return [
       ...hosts.map((h) => {
-        const binding = p.bindings.find((b) => b.hostId === h.id);
         const online = h.status === "online";
         return {
           label: h.name + " · " + (online ? "Online" : h.status),
-          detail: online ? (binding?.rootCwd ?? "Set directory…") : "Reconnect…",
+          detail: online ? "Choose workspace…" : "Reconnect…",
           disabled: h.status === "connecting",
           onClick: async () => {
             if (!online) {
@@ -124,7 +123,7 @@ export function TabBar({
                 return;
               }
             }
-            chooseProjectHost(p, h.id);
+            show({ type: "link", projectId: p.id, hostId: h.id });
           },
         };
       }),
@@ -203,6 +202,7 @@ export function TabBar({
 
   function buildMenu(entry: TabEntry): MenuItem[] {
     const { workspace: owner, tab } = entry;
+    const member = projectFor(projects, owner, tab.id);
     const isRemoteWorkspace = hostOf(owner) !== "local";
     const idx = owner.tabs.findIndex((t) => t.id === tab.id);
     const closableOthers = owner.tabs.filter((t) => t.id !== tab.id && !t.pinned);
@@ -241,6 +241,16 @@ export function TabBar({
             },
           ]
         : []),
+      { separator: true },
+      {
+        label: member ? "Move to Project…" : "Add to Project…",
+        onClick: () => show({ type: "assign", workspaceId: owner.id, tabId: tab.id }),
+      },
+      ...(member ? [{
+        label: "Remove from Project",
+        detail: member.name,
+        onClick: () => unassign(member.id, entry.id),
+      }] : []),
       { separator: true },
       {
         label: "Close",
@@ -282,7 +292,7 @@ export function TabBar({
     if (dragId && dragId !== targetId) {
       if (project) {
         const order = insertAtAnchor(entries, dragId, targetId, side).map((entry) => entry.id);
-        edit(project.id, { order });
+        reorder(project.id, order);
       } else {
         const from = entries.find((e) => e.id === dragId);
         const to = entries.find((e) => e.id === targetId);
@@ -481,7 +491,7 @@ export function TabBar({
       {project && (
         <button
           className="icon-btn project-picker"
-          title="New tab on another host"
+          title="New tab on a host or workspace"
           aria-haspopup="true"
           aria-expanded={!!picker}
           onClick={(e) => {

@@ -1425,13 +1425,14 @@ export async function addTabInheritingCwd(workspaceId: string) {
   }
   if (inProjectView) {
     if (useWorkspaceStore.getState().activeWorkspaceId !== ws.id ||
+        useWorkspaceStore.getState().activeWorkspace()?.activeTabId !== ws.activeTabId ||
         !useLayoutStore.getState().projectView) return;
     const project = projectFor(useProjectStore.getState().projects, ws);
     const binding = project?.bindings.find((b) => matchesBinding(b, ws));
-    if (project && binding) {
+    if (project) {
       await openProjectTab({
         projectId: project.id, name: project.name, hostId: hostOf(ws), workspaceId,
-        cwd: cwd ?? binding.rootCwd,
+        cwd: cwd ?? binding?.rootCwd ?? "~",
       }).catch((error) => projectError(error, ws));
       return;
     }
