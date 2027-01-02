@@ -1,33 +1,40 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useWorkspaceStore } from "../stores/workspace-store";
-import { useProjectStore, useProjectUI, selectProject } from "../stores/project-store";
-import { hostOf, matchesBinding, projectFor, projectMembers } from "../lib/projects";
+import {
+  useProjectStore,
+  useProjectUI,
+  selectProject,
+  selectUnassigned,
+} from "../stores/project-store";
+import { hostOf, projectFor, groupWorkspaces } from "../lib/projects";
 import { projectHost, useProjectHosts } from "../lib/project-hosts";
-import type { WorkspaceAgentStatus } from "../lib/workspace-agents";
+import { workspacesAgentStatus } from "../lib/workspace-agents";
+import { tabsNeedingAttention } from "../lib/attention";
+import { useAttentionStore } from "../stores/attention-store";
+import { useAgentPtyStore } from "../stores/agent-pty-store";
+import { usePaneRuntimeStore } from "../stores/pane-runtime-store";
+import type { Workspace } from "../lib/types";
 
-interface Props {
-  rail?: boolean;
-  attention: Map<string, number>;
-  agents: Map<string, WorkspaceAgentStatus>;
-}
-
-export function ProjectList({ rail, attention, agents }: Props) {
+export function ProjectList({ rail }: { rail?: boolean }) {
+  const waiting = useAttentionStore((s) => s.waiting);
+  const observations = useAgentPtyStore((s) => s.observations);
+  const statuses = usePaneRuntimeStore((s) => s.statuses);
   const workspaces = useWorkspaceStore((s) => s.workspaces);
   const active = useWorkspaceStore((s) => s.activeWorkspace());
   const emptyId = useWorkspaceStore((s) => s.emptyProject?.id);
-  const setActive = useWorkspaceStore((s) => s.setActiveWorkspace);
   const projects = useProjectStore((s) => s.projects);
   const show = useProjectUI((s) => s.show);
   const hosts = useProjectHosts();
   const selected = emptyId ? projects.find((p) => p.id === emptyId) : projectFor(projects, active);
-  const loose = workspaces.filter((w) => !projectFor(projects, w));
+  const groups = useMemo(() => groupWorkspaces(projects, workspaces), [projects, workspaces]);
+  const loose = groups.get(undefined) ?? [];
   const [expanded, setExpanded] = useState(!selected);
   useEffect(() => {
     if (!selected) setExpanded(true);
   }, [selected?.id, active?.id]);
 
-  function dot(ids: string[]) {
-    if (ids.some((id) => attention.has(id))) {
+  function dot(group: Workspace[]) {
+    if (tabsNeedingAttention(group, waiting).length) {
       return (
         <span
           className={rail ? "rail-attention-dot" : "ws-attention-dot"}
@@ -35,8 +42,9 @@ export function ProjectList({ rail, attention, agents }: Props) {
         />
       );
     }
+    const agents = workspacesAgentStatus(group, observations, { statuses });
     const state = ["attention", "waiting", "executing", "unknown"].find((s) =>
-      ids.some((id) => agents.get(id)?.state === s),
+      group.some((w) => agents.get(w.id)?.state === s),
     );
     return (
       state && (
@@ -51,17 +59,16 @@ export function ProjectList({ rail, attention, agents }: Props) {
   return (
     <>
       {projects.map((p) => {
-        const members = projectMembers(p, workspaces);
+        const members = groups.get(p.id) ?? [];
         const summary =
-          p.bindings
-            .map((b) => {
-              const h = projectHost(hosts, b.hostId);
-              const missing = !members.some((w) => matchesBinding(b, w));
-              return h.name + (h.status !== "online" ? " (offline)" : missing ? " (missing)" : "");
+          [...new Set(members.map(hostOf))]
+            .map((id) => {
+              const h = projectHost(hosts, id);
+              return h.name + (h.status === "online" ? "" : " (offline)");
             })
             .join(" · ") || "No tabs yet";
         const settings = () => show({ type: "settings", projectId: p.id });
-        const status = dot(members.map((w) => w.id));
+        const status = dot(members);
         const active = selected === p;
         if (rail)
           return (
@@ -137,26 +144,20 @@ export function ProjectList({ rail, attention, agents }: Props) {
           <svg className="ws-host-chevron" viewBox="0 0 12 12" aria-hidden="true">
             <path d="m4 2 4 4-4 4" />
           </svg>
-          Unassigned <span className="ws-host-count">{loose.length}</span>
+          Unassigned{" "}
+          <span className="ws-host-count">{loose.reduce((n, w) => n + w.tabs.length, 0)}</span>
         </button>
       )}
       {(rail || expanded) &&
         loose.map((w) => {
           const h = projectHost(hosts, hostOf(w));
-          const assign = () => show({ type: "assign", workspaceId: w.id });
+          const isActive = !selected && w.id === active?.id;
           return (
-            <div
-              className={rail ? "" : "project-item" + (w === active ? " active" : "")}
-              key={w.id}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                assign();
-              }}
-            >
+            <div className={rail ? "" : "project-item" + (isActive ? " active" : "")} key={w.id}>
               <button
-                className={rail ? "rail-item" + (w === active ? " active" : "") : "project-open"}
+                className={rail ? "rail-item" + (isActive ? " active" : "") : "project-open"}
                 title={w.name + " · " + h.name}
-                onClick={() => setActive(w.id)}
+                onClick={() => selectUnassigned(w)}
               >
                 {rail ? (
                   w.icon || w.name[0]?.toUpperCase()
@@ -164,18 +165,13 @@ export function ProjectList({ rail, attention, agents }: Props) {
                   <span>
                     <strong>{w.name}</strong>
                     <small>
-                      {h.name}
+                      {h.name} · {w.tabs.length} {w.tabs.length === 1 ? "tab" : "tabs"}
                       {h.status !== "online" && " · Offline"}
                     </small>
                   </span>
                 )}
-                {dot([w.id])}
+                {dot([w])}
               </button>
-              {!rail && (
-                <button className="icon-btn" title="Add workspace to project" onClick={assign}>
-                  ＋
-                </button>
-              )}
             </div>
           );
         })}

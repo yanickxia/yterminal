@@ -1,9 +1,14 @@
 import { useEffect, useRef, useState } from "react";
+import { useLayoutStore } from "../stores/layout-store";
 import { useWorkspaceStore } from "../stores/workspace-store";
-import { useProjectStore, useProjectUI, type ProjectDialog as Dialog } from "../stores/project-store";
-import { hostOf, matchesBinding, projectFor, type Project } from "../lib/projects";
+import {
+  useProjectStore,
+  useProjectUI,
+  type ProjectDialog as Dialog,
+} from "../stores/project-store";
+import { hostOf, matchesBinding, projectFor } from "../lib/projects";
 import { projectHost, useProjectHosts } from "../lib/project-hosts";
-import { openProjectTab, resolveProjectCwd } from "../lib/project-actions";
+import { openProjectTab, resolveProjectCwd, uncategorizedWorkspace } from "../lib/project-actions";
 import { HostRequestError } from "../lib/host-transport";
 import { requireHost } from "../lib/workspace-sync";
 import { takeControlOfWorkspace } from "../lib/terminal-manager";
@@ -19,11 +24,15 @@ function Editor({ dialog }: { dialog: Dialog }) {
   const ref = useRef<HTMLDialogElement>(null);
   const show = useProjectUI((s) => s.show);
   const workspaces = useWorkspaceStore((s) => s.workspaces);
-  const { projects, createEmpty, link, edit, unlink, remove } = useProjectStore();
+  const { projects, createEmpty, assign, edit, unlink, remove } = useProjectStore();
   const hosts = useProjectHosts();
-  const project = "projectId" in dialog ? projects.find((p) => p.id === dialog.projectId) : undefined;
+  const project =
+    "projectId" in dialog ? projects.find((p) => p.id === dialog.projectId) : undefined;
   const target =
     "workspaceId" in dialog ? workspaces.find((w) => w.id === dialog.workspaceId) : undefined;
+  const targetTab =
+    dialog.type === "assign" ? target?.tabs.find((t) => t.id === dialog.tabId) : undefined;
+  const source = targetTab && projectFor(projects, target, targetTab.id);
   const firstTab = dialog.type === "link" && !dialog.hostId;
   const [hostId, setHostId] = useState(() => {
     if (dialog.type === "create") return "";
@@ -31,31 +40,29 @@ function Editor({ dialog }: { dialog: Dialog }) {
     return target ? hostOf(target) : "local";
   });
   const withoutHost = dialog.type === "create" && !hostId;
+  const opening = !withoutHost && (dialog.type === "link" || dialog.type === "create");
   const host = projectHost(hosts, hostId);
+  const fallback = uncategorizedWorkspace(workspaces, hostId);
+  const candidates = workspaces.filter((w) => hostOf(w) === hostId && w !== fallback);
+  function startingDirectory(host: string, workspaceId?: string) {
+    const w = workspaceId
+      ? workspaces.find((w) => w.id === workspaceId && hostOf(w) === host)
+      : uncategorizedWorkspace(workspaces, host);
+    const saved = w && project?.bindings.find((b) => matchesBinding(b, w));
+    if (saved) return saved.rootCwd;
+    return workspaceId ? (w?.tabs.find((t) => t.id === w.activeTabId)?.cwd ?? "~") : "~";
+  }
   const [name, setName] = useState(project?.name ?? target?.name ?? "");
-  const [existing, setExisting] = useState(target?.id ?? "");
+  const [existing, setExisting] = useState("");
   const [projectId, setProjectId] = useState(project?.id ?? "");
-  const [cwd, setCwd] = useState(
-    project?.bindings.find((b) => b.hostId === hostId)?.rootCwd ??
-      target?.tabs.find((t) => t.id === target.activeTabId)?.cwd ??
-      "~",
-  );
+  const [cwd, setCwd] = useState(() => startingDirectory(hostId));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [unlinked, setUnlinked] = useState<string[]>([]);
   const [paths, setPaths] = useState<Record<string, string>>({});
   const [needsControl, setNeedsControl] = useState(false);
-  const candidates = workspaces.filter((w) => hostOf(w) === hostId && !projectFor(projects, w));
-  const free = (p: Project) => !p.bindings.some((b) => b.hostId === hostId);
-  const current = workspaces.find((w) => w.id === existing);
-  const available = hosts.filter(
-    (h) =>
-      !project?.bindings.some(
-        (b) => b.hostId === h.id && workspaces.some((w) => matchesBinding(b, w)),
-      ),
-  );
-
+  const destination = existing || fallback?.id;
   useEffect(() => {
     const element = ref.current!;
     element.showModal();
@@ -87,34 +94,57 @@ function Editor({ dialog }: { dialog: Dialog }) {
         if (!name.trim()) throw new Error("Enter a project name.");
         const changes = project.bindings.filter(
           (b) =>
-            !unlinked.includes(b.hostId) &&
-            paths[b.hostId] !== undefined &&
-            paths[b.hostId].trim() !== b.rootCwd,
+            !unlinked.includes(b.workspaceId) &&
+            paths[b.workspaceId] !== undefined &&
+            paths[b.workspaceId].trim() !== b.rootCwd,
         );
         for (const b of changes) {
-          await resolveProjectCwd(await requireHost(b.hostId), paths[b.hostId]);
+          await resolveProjectCwd(await requireHost(b.hostId), paths[b.workspaceId]);
         }
-        for (const b of changes) link(project.id, name, { ...b, rootCwd: paths[b.hostId].trim() });
-        for (const id of unlinked) unlink(project.id, id);
-        edit(project.id, { name: name.trim() });
+        const latest = useProjectStore.getState().projects.find((p) => p.id === project.id);
+        if (!latest) throw new Error("Project no longer available.");
+        edit(project.id, {
+          name: name.trim(),
+          bindings: latest.bindings.map((b) =>
+            changes.includes(b) ? { ...b, rootCwd: paths[b.workspaceId].trim() } : b,
+          ),
+        });
+        for (const b of project.bindings) {
+          if (unlinked.includes(b.workspaceId)) unlink(project.id, b);
+        }
         return;
       }
       if (!projectId && !name.trim()) throw new Error("Enter a project name.");
       if (withoutHost) return createEmpty(name);
+      if (dialog.type === "assign") {
+        if (!target || !targetTab) throw new Error("Tab no longer available.");
+        assign(
+          projectId || undefined,
+          name,
+          {
+            workspaceId: target.id,
+            hostId,
+            rootCwd: targetTab.cwd ?? "~",
+          },
+          targetTab.id,
+        );
+        useLayoutStore.getState().setProjectView(true);
+        useWorkspaceStore.getState().setActiveTab(target.id, targetTab.id);
+        return;
+      }
       await openProjectTab({
         projectId: projectId || undefined,
         name: name.trim(),
         hostId,
         cwd,
         workspaceId: existing || undefined,
-        linkOnly: dialog.type === "assign",
       });
     });
   }
 
   const titles = {
     create: "New project",
-    assign: "Add workspace to project",
+    assign: source ? "Move tab to project" : "Add tab to project",
     link: firstTab ? "Open first tab" : "Open on " + host.name,
     settings: "Project settings",
     error: "Project action failed",
@@ -122,7 +152,7 @@ function Editor({ dialog }: { dialog: Dialog }) {
   };
   const labels = {
     create: withoutHost ? "Create project" : "Open project",
-    assign: "Add to project",
+    assign: source ? "Move tab" : "Add to project",
     link: "Open tab",
     settings: confirmRemove ? "Remove project" : "Save",
     error: "OK",
@@ -186,22 +216,25 @@ function Editor({ dialog }: { dialog: Dialog }) {
               <>
                 {nameField}
                 <p>
-                  Starting directories for new tabs. Unlinking keeps the workspace and its sessions.
+                  Set a starting directory for each workspace. Unlink removes its tabs from this
+                  project and keeps the sessions running.
                 </p>
                 {project?.bindings.map((b) => {
                   const h = projectHost(hosts, b.hostId);
-                  const pending = unlinked.includes(b.hostId);
+                  const pending = unlinked.includes(b.workspaceId);
                   const w = workspaces.find((item) => matchesBinding(b, item));
                   return (
-                    <div key={b.hostId} className="project-binding">
+                    <div key={b.workspaceId} className="project-binding">
                       <label>
                         {h.name} · {w?.name ?? "Workspace unavailable"} · {h.status}
                         {w && (
                           <input
-                            value={paths[b.hostId] ?? b.rootCwd}
+                            value={paths[b.workspaceId] ?? b.rootCwd}
                             required
                             disabled={pending || h.status !== "online"}
-                            onChange={(e) => setPaths({ ...paths, [b.hostId]: e.target.value })}
+                            onChange={(e) =>
+                              setPaths({ ...paths, [b.workspaceId]: e.target.value })
+                            }
                           />
                         )}
                       </label>
@@ -209,7 +242,9 @@ function Editor({ dialog }: { dialog: Dialog }) {
                         type="button"
                         onClick={() =>
                           setUnlinked(
-                            pending ? unlinked.filter((id) => id !== h.id) : [...unlinked, h.id],
+                            pending
+                              ? unlinked.filter((id) => id !== b.workspaceId)
+                              : [...unlinked, b.workspaceId],
                           )
                         }
                       >
@@ -218,9 +253,9 @@ function Editor({ dialog }: { dialog: Dialog }) {
                     </div>
                   );
                 })}
-                {project && available.length > 0 && (
+                {project && hosts.length > 0 && (
                   <label>
-                    Open on another host
+                    Open a new tab
                     <select
                       value=""
                       disabled={
@@ -233,7 +268,7 @@ function Editor({ dialog }: { dialog: Dialog }) {
                       <option disabled value="">
                         Select host…
                       </option>
-                      {available.map((h) => (
+                      {hosts.map((h) => (
                         <option key={h.id} value={h.id}>
                           {h.name} · {h.status}
                         </option>
@@ -257,11 +292,13 @@ function Editor({ dialog }: { dialog: Dialog }) {
                   Project
                   <select value={projectId} onChange={(e) => setProjectId(e.target.value)}>
                     <option value="">New project…</option>
-                    {projects.filter(free).map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
+                    {projects
+                      .filter((p) => p !== source)
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
                   </select>
                 </label>
               )}
@@ -275,7 +312,7 @@ function Editor({ dialog }: { dialog: Dialog }) {
                     onChange={(e) => {
                       setHostId(e.target.value);
                       setExisting("");
-                      setCwd("~");
+                      setCwd(startingDirectory(e.target.value));
                       setError("");
                       setNeedsControl(false);
                     }}
@@ -290,32 +327,34 @@ function Editor({ dialog }: { dialog: Dialog }) {
                 </label>
               ) : (
                 <p>
-                  {project?.name ?? target?.name} · {host.name}
+                  {targetTab
+                    ? [targetTab.customName || targetTab.name, target?.name, host.name].join(" · ")
+                    : [project?.name, host.name].join(" · ")}
                 </p>
               )}
-              {dialog.type === "link" && candidates.length > 0 && (
+              {opening && (
                 <label>
-                  Workspace
+                  Workspace (optional)
                   <select
                     value={existing}
                     onChange={(e) => {
-                      const selected = candidates.find((w) => w.id === e.target.value);
                       setExisting(e.target.value);
-                      setCwd(selected?.tabs.find((t) => t.id === selected.activeTabId)?.cwd ?? "~");
+                      setCwd(startingDirectory(hostId, e.target.value));
+                      setError("");
                       setNeedsControl(false);
                     }}
                   >
-                    <option value="">Create a new workspace</option>
+                    <option value="">{fallback?.name ?? "Uncategorized"}</option>
                     {candidates.map((w) => (
                       <option key={w.id} value={w.id}>
-                        {w.name} · {w.tabs.length} tabs
+                        {w.name} · {w.tabs.length} {w.tabs.length === 1 ? "tab" : "tabs"}
                       </option>
                     ))}
                   </select>
                 </label>
               )}
-              {current && <p>All {current.tabs.length} existing tabs will join the project.</p>}
-              {!withoutHost && (
+              {opening && existing && <p>Only the new tab will join this project.</p>}
+              {opening && (
                 <label>
                   Starting directory on {host.name}
                   <input
@@ -327,7 +366,7 @@ function Editor({ dialog }: { dialog: Dialog }) {
                   />
                 </label>
               )}
-              {!withoutHost && host.status !== "online" && (
+              {opening && host.status !== "online" && (
                 <button
                   type="button"
                   disabled={host.status === "connecting"}
@@ -343,12 +382,12 @@ function Editor({ dialog }: { dialog: Dialog }) {
                   {host.status === "connecting" ? "Connecting…" : "Reconnect " + host.name}
                 </button>
               )}
-              {needsControl && existing && (
+              {needsControl && destination && (
                 <button
                   type="button"
                   onClick={() =>
                     void perform(async () => {
-                      await takeControlOfWorkspace(existing);
+                      await takeControlOfWorkspace(destination);
                       setNeedsControl(false);
                     }, false)
                   }
@@ -369,7 +408,7 @@ function Editor({ dialog }: { dialog: Dialog }) {
               className={confirmRemove ? "project-danger" : "project-primary"}
               type="submit"
               disabled={
-                !withoutHost && ["create", "link", "assign"].includes(dialog.type) && host.status !== "online"
+                (opening && host.status !== "online") || (dialog.type === "assign" && !targetTab)
               }
             >
               {busy ? "Working…" : labels[dialog.type]}

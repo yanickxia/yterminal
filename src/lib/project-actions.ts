@@ -2,8 +2,8 @@ import { useLayoutStore } from "../stores/layout-store";
 import { useProjectStore, useProjectUI } from "../stores/project-store";
 import { makeTab, makeWorkspace, useWorkspaceStore } from "../stores/workspace-store";
 import { HostRequestError, type HostTransport } from "./host-transport";
-import { hostOf, matchesBinding, projectFor, type Project } from "./projects";
-import type { Workspace } from "./types";
+import { hostOf, projectFor } from "./projects";
+import type { TabFile, Workspace } from "./types";
 import { toSharedTab } from "./workspace-protocol";
 import {
   flushWorkspaceOperations,
@@ -59,7 +59,9 @@ async function writable(w: Workspace) {
   await host.ensureControl(w.id, false);
   if (
     host !== transportForWorkspace(w.id) ||
-    !useWorkspaceStore.getState().workspaces.some((ws) => ws.id === w.id && hostOf(ws) === hostOf(w))
+    !useWorkspaceStore
+      .getState()
+      .workspaces.some((ws) => ws.id === w.id && hostOf(ws) === hostOf(w))
   ) {
     throw new Error("Workspace is no longer available.");
   }
@@ -85,20 +87,45 @@ export function mutateTab(w: Workspace, action: () => void) {
     .catch((error) => projectError(error, w));
 }
 
+export function openFileInView(workspaceId: string, file: TabFile) {
+  const store = useWorkspaceStore.getState();
+  const w = store.workspaces.find((w) => w.id === workspaceId);
+  if (!w || !useLayoutStore.getState().projectView) return store.openFileTab(workspaceId, file);
+  const { projects, assign } = useProjectStore.getState();
+  const project = projectFor(projects, w);
+  // Reusing another project's viewer would jump groups when following a link.
+  const visible = new Set(
+    w.tabs.filter((t) => projectFor(projects, w, t.id) === project).map((t) => t.id),
+  );
+  const tabId = store.openFileTab(workspaceId, file, visible);
+  if (project && !visible.has(tabId)) {
+    assign(project.id, project.name, { hostId: hostOf(w), workspaceId, rootCwd: "~" }, tabId);
+  }
+  return tabId;
+}
+
 interface OpenOptions {
   projectId?: string;
   name: string;
   hostId: string;
   cwd: string;
   workspaceId?: string;
-  linkOnly?: boolean;
+}
+
+// Names are user-editable and need not be unique. A random suffix keeps the
+// workspace ID distinct even when two hosts are both local on their own machine.
+const uncategorizedPrefix = "ws_uncategorized_";
+
+export function uncategorizedWorkspace(workspaces: Workspace[], hostId: string) {
+  return workspaces.find((w) => hostOf(w) === hostId && w.id.startsWith(uncategorizedPrefix));
 }
 
 const opening = new Map<string, Promise<void>>();
+const creating = new Map<string, Promise<void>>();
 
 export function openProjectTab(options: OpenOptions) {
-  if (options.workspaceId && !options.linkOnly) return open(options);
-  const key = JSON.stringify([options.projectId ?? options.name, options.hostId]);
+  if (options.workspaceId) return open(options);
+  const key = JSON.stringify([options.projectId ?? options.name, options.hostId, options.cwd]);
   const pending = opening.get(key);
   if (pending) return pending;
   const task = open(options).finally(() => opening.delete(key));
@@ -106,55 +133,58 @@ export function openProjectTab(options: OpenOptions) {
   return task;
 }
 
-async function open({ projectId, name, hostId, cwd, workspaceId, linkOnly }: OpenOptions) {
+async function createUncategorized(w: Workspace) {
+  await queueCreateWorkspace(w);
+  await flushWorkspaceOperations(w.id);
+}
+
+async function open({ projectId, name, hostId, cwd, workspaceId }: OpenOptions) {
   const initial = useWorkspaceStore.getState().activeWorkspace();
   const initialEmpty = useWorkspaceStore.getState().emptyProject?.id;
   const initialView = useLayoutStore.getState().projectView;
   const host = await requireHost(hostId);
   const path = await resolveProjectCwd(host, cwd);
-  const { projects } = useProjectStore.getState();
-  const p = projects.find((item) => item.id === projectId);
-  if (projectId && !p) throw new Error("Project no longer available.");
-  const { workspaces } = useWorkspaceStore.getState();
-  const binding = p?.bindings.find((b) => b.hostId === hostId);
-  const bound = binding && workspaces.find((w) => matchesBinding(binding, w));
-  const existing = workspaces.find((w) => w.id === workspaceId && hostOf(w) === hostId);
-  if (workspaceId && !existing) throw new Error("Workspace no longer available.");
-  if (bound && bound !== existing) throw new Error("Host association changed. Reopen the menu.");
-  if (
-    existing &&
-    projects.some((other) => other !== p && other.bindings.some((b) => matchesBinding(b, existing)))
-  ) {
-    throw new Error("Workspace already belongs to another project.");
-  }
   if (host !== (await requireHost(hostId))) throw new Error("Host reconnected. Please retry.");
-  const w = existing ?? makeWorkspace(p?.name ?? name, hostId, path);
-  let tabId = w.activeTabId;
-  if (!existing) {
-    await queueCreateWorkspace(w);
-  } else if (!linkOnly) {
+  // The host queue is per workspace. Before the first workspace exists there is
+  // no shared queue yet, so concurrent projects must wait for that first ACK.
+  const pending = !workspaceId && creating.get(hostId);
+  if (pending) await pending;
+  if (projectId && !useProjectStore.getState().projects.some((p) => p.id === projectId)) {
+    throw new Error("Project no longer available.");
+  }
+  const { workspaces } = useWorkspaceStore.getState();
+  const existing = workspaceId
+    ? workspaces.find((w) => w.id === workspaceId && hostOf(w) === hostId)
+    : uncategorizedWorkspace(workspaces, hostId);
+  if ((workspaceId || pending) && !existing) throw new Error("Workspace no longer available.");
+  let w: Workspace;
+  let tabId: string;
+  if (existing) {
+    w = existing;
     const tab = makeTab("shell", path);
     tabId = tab.id;
     await queueWorkspaceOperation(
       w.id,
-      {
-        op: "add_tab",
-        data: { tab: toSharedTab(tab), index: null },
-      },
+      { op: "add_tab", data: { tab: toSharedTab(tab), index: null } },
       hostId,
     );
+    await flushWorkspaceOperations(w.id);
+  } else {
+    w = makeWorkspace("Uncategorized", hostId, path);
+    w.id = uncategorizedPrefix + w.id;
+    tabId = w.tabs[0].id;
+    const task = createUncategorized(w).finally(() => creating.delete(hostId));
+    creating.set(hostId, task);
+    await task;
   }
-  await flushWorkspaceOperations(w.id);
   const store = useWorkspaceStore.getState();
   const confirmed = store.workspaces.find((item) => item.id === w.id && hostOf(item) === hostId);
-  if (!confirmed || (tabId && !confirmed.tabs.some((t) => t.id === tabId))) {
+  if (!confirmed?.tabs.some((t) => t.id === tabId)) {
     throw new Error("Host did not confirm the new workspace or tab.");
   }
-  if (!bound) {
-    useProjectStore
-      .getState()
-      .link(projectId, name, { hostId, workspaceId: w.id, rootCwd: cwd.trim() });
-  }
+  useProjectStore
+    .getState()
+    .assign(projectId, name, { hostId, workspaceId: w.id, rootCwd: cwd.trim() }, tabId);
   // A slow SSH response must not redirect typing after the user switches tasks.
   const active = store.activeWorkspace();
   if (
@@ -164,23 +194,5 @@ async function open({ projectId, name, hostId, cwd, workspaceId, linkOnly }: Ope
   )
     return;
   useLayoutStore.getState().setProjectView(true);
-  if (tabId) store.setActiveTab(w.id, tabId);
-  else store.setActiveWorkspace(w.id);
-}
-
-export function chooseProjectHost(p: Project, hostId: string) {
-  const binding = p.bindings.find((b) => b.hostId === hostId);
-  const w =
-    binding && useWorkspaceStore.getState().workspaces.find((w) => matchesBinding(binding, w));
-  if (!w || !binding) {
-    useProjectUI.getState().show({ type: "link", projectId: p.id, hostId });
-    return;
-  }
-  void openProjectTab({
-    projectId: p.id,
-    name: p.name,
-    hostId,
-    workspaceId: w.id,
-    cwd: binding.rootCwd,
-  }).catch((error) => projectError(error, w));
+  store.setActiveTab(w.id, tabId);
 }

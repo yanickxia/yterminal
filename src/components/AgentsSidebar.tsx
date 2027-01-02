@@ -111,7 +111,7 @@ export function AgentsSidebar({ hostLabels }: { hostLabels: ReadonlyMap<string, 
                 ) : (
                   <span className="agents-sidebar-name">{entry.agentName ?? `${kind} · ${entry.tabName}`}</span>
                 )}
-                <span className="agents-sidebar-location">{(projectView && projectFor(projects, workspace)?.name) || entry.workspaceName} / {hostLabels.get(entry.hostId) ?? "Remote"}</span>
+                <span className="agents-sidebar-location">{(projectView && projectFor(projects, workspace, entry.tabId)?.name) || entry.workspaceName} / {hostLabels.get(entry.hostId) ?? "Remote"}</span>
               </span>
               <span className={`agents-sidebar-state ${state}`}><span className="agents-sidebar-dot" />{connected ? stateLabel[state] : "Offline"}</span>
             </>;

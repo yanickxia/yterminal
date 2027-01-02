@@ -9,6 +9,7 @@ import {
   classifyFilePath,
   looksLikePath,
 } from "./file-link-classify";
+import { openFileInView } from "./project-actions";
 import { pathIsFile } from "./file-reader";
 import { isWeb } from "./platform";
 import { openUrl, openPath } from "./opener";
@@ -75,7 +76,7 @@ export async function handleClickedToken(
   if (target.kind === "view") {
     // Open (or re-activate) a read-only file viewer tab in the active workspace.
     if (!wsId) return false;
-    store.openFileTab(wsId, {
+    openFileInView(wsId, {
       path: target.path,
       language: target.language,
       markdown: target.markdown,

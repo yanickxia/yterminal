@@ -9,8 +9,7 @@ import { usePaneRuntimeStore } from "../stores/pane-runtime-store";
 import { tabsNeedingAttention } from "../lib/attention";
 import { workspacesAgentStatus } from "../lib/workspace-agents";
 import { ProjectList } from "./ProjectList";
-import { projectFor } from "../lib/projects";
-import { useProjectStore, useProjectUI } from "../stores/project-store";
+import { useProjectUI } from "../stores/project-store";
 import { AgentsSidebar } from "./AgentsSidebar";
 import { EmojiPicker } from "./EmojiPicker";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
@@ -67,7 +66,6 @@ export function WorkspaceSidebar({
   );
   const toggleAi = useAiStore((s) => s.toggleOpen);
   const toggleGit = useGitStore((s) => s.toggleOpen);
-  const projects = useProjectStore((s) => s.projects);
   const show = useProjectUI((s) => s.show);
   const projectView = useLayoutStore((s) => s.projectView);
   const setProjectView = useLayoutStore((s) => s.setProjectView);
@@ -238,14 +236,6 @@ export function WorkspaceSidebar({
     const closableAfter = sameHost.filter(
       (x, i) => i > idx && !x.pinned
     );
-    const p = projectFor(projects, w);
-    const association: MenuItem = p ? {
-      label: "Project settings · " + p.name,
-      onClick: () => show({ type: "settings", projectId: p.id }),
-    } : {
-      label: "Add to Project…",
-      onClick: () => show({ type: "assign", workspaceId: w.id }),
-    };
     const takeControl: MenuItem = {
       label: "Take Control",
       onClick: () => {
@@ -256,7 +246,6 @@ export function WorkspaceSidebar({
     };
     if (hostId !== "local") {
       return [
-        association,
         takeControl,
         {
           label: "Reconnect Host",
@@ -282,7 +271,6 @@ export function WorkspaceSidebar({
       ];
     }
     return [
-      association,
       takeControl,
       { separator: true },
       {
@@ -351,7 +339,7 @@ export function WorkspaceSidebar({
           ⌕
         </button>
         <div className="rail-list">
-          {projectView ? <ProjectList rail attention={attentionByWs} agents={agentByWs} /> : hostGroups.map((group) => {
+          {projectView ? <ProjectList rail /> : hostGroups.map((group) => {
             const hostCollapsed = collapsedHostIds.includes(group.id);
             const label = `${hostCollapsed ? "Expand" : "Collapse"} ${group.name} · ${group.status} · ${group.workspaces.length} workspaces`;
             return (
@@ -543,7 +531,7 @@ export function WorkspaceSidebar({
             ))}
           </div>
         )}
-        {projectView ? <ProjectList attention={attentionByWs} agents={agentByWs} /> : hostGroups.map((group) => {
+        {projectView ? <ProjectList /> : hostGroups.map((group) => {
           const hostCollapsed = collapsedHostIds.includes(group.id);
           return (
           <div className="ws-host-group" key={group.id}>

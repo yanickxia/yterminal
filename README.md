@@ -42,26 +42,28 @@ drag-and-drop reordering.
 
 ## Group tabs by project
 
-Use **By Project** in the sidebar to keep terminals from several hosts together.
-Choose **+** beside **Projects**, enter a name and press Enter. The project
-stays empty until you choose **Open first tab** or press **⌘T** and select
-a host and working directory. You can also pick a host while creating the
-project to start a shell immediately. To use an existing workspace, right-click
-it in **By Host** and choose **Add to Project**.
+**By Host** shows every tab in its workspace. **By Project** groups individual
+tabs across hosts and workspaces. A workspace can contain tabs from several
+projects, and a project can use multiple workspaces on the same host.
 
-- **+** in the tab bar opens a shell on the active host in the current directory.
-  Use **⌘T** on macOS or **Ctrl+Shift+T** on Linux and Windows.
-- **⌄** opens a tab on a chosen host in its saved project directory. On first
-  use, link an unassigned workspace or create one. The target host resolves
-  `~`. Each tab shows its host and splits stay on that same machine.
-- Right-click a project to change its name or starting directories, unlink a
-  workspace or remove the project. Unlinked workspaces keep their sessions.
-  Closing a tab still closes its shells on the owning machine.
+1. Choose **By Project**, click **+** beside **Projects**, enter a name and
+   press Enter. You can also pick a host here to open a shell immediately.
+2. Choose **Open first tab**, select a host and optionally choose a workspace.
+   Only the new tab joins the project. Leaving the default creates or reuses
+   the host's **Uncategorized** workspace. The chosen host resolves `~`.
+3. Use **+** in the tab bar, **⌘T** on macOS or **Ctrl+Shift+T** on Linux
+   and Windows to inherit the active workspace and directory. Use **⌄** to
+   choose a host, workspace and starting directory for another tab.
 
-A project links up to one workspace per host. Each workspace belongs to at
-most one project and contributes all its tabs. The grouping, tab order and
-last selection are saved on this client. Other clients see the underlying
-workspaces and shared tabs. **By Host** remains the default.
+Right-click a tab in either view to add it to a project, move it to another
+project or remove it from the project. These actions keep its shell running.
+**Unassigned** shows tabs without a project, grouped by workspace. Closing a
+tab still closes its shells on the owning machine.
+
+Right-click a project to edit its name and starting directories, unlink a
+workspace or remove the project. Grouping, order and last selection are
+local to this client. Upgrading preserves existing project tabs. Future tabs
+opened from **By Host** or another client stay unassigned until added.
 
 ## Docker Web
 

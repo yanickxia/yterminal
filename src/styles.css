@@ -2732,7 +2732,7 @@ body {
 .project-open > svg { flex: none; color: var(--chrome-muted); }
 .active .project-open > svg { color: var(--accent); }
 .project-open > span { min-width: 0; }
-.project-open strong, .project-open small, .project-path, .tab-host {
+.project-open strong, .project-open small, .project-workspace, .project-path, .tab-host {
   display: block;
   white-space: nowrap;
   overflow: hidden;
@@ -2796,6 +2796,7 @@ body {
 .tabbar .project-picker { margin-left: -4px; }
 .ctx-menu:has(.ctx-detail) { width: min(300px, calc(100vw - 10px)); max-height: 80vh; overflow-y: auto; }
 .ctx-detail { display: block; font-size: 11px; margin-top: 3px; color: var(--chrome-muted); overflow-wrap: anywhere; }
+.project-workspace { max-width: 18%; color: var(--fg); }
 .project-path { max-width: 55%; min-width: 50px; margin-right: auto; text-align: left; direction: rtl; }
 .project-empty {
   flex: 1;

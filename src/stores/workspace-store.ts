@@ -132,7 +132,7 @@ interface WorkspaceState {
    * the same path already exists there, it's activated instead of duplicated.
    * Returns the tab id that ended up active.
    */
-  openFileTab: (workspaceId: string, file: TabFile) => string;
+  openFileTab: (workspaceId: string, file: TabFile, visible?: ReadonlySet<string>) => string;
   removeTab: (workspaceId: string, tabId: string) => void;
   renameTab: (workspaceId: string, tabId: string, name: string) => void;
   /**
@@ -761,7 +761,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         });
       },
 
-      openFileTab: (workspaceId, file) => {
+      openFileTab: (workspaceId, file, visible) => {
         let resultId = "";
         let created: Tab | undefined;
         set((s) => ({
@@ -769,7 +769,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             if (w.id !== workspaceId) return w;
             // reuse an existing file tab for the same path instead of stacking
             // duplicates — just re-activate it.
-            const existing = w.tabs.find((t) => t.file?.path === file.path);
+            const existing = w.tabs.find((t) => t.file?.path === file.path && (!visible || visible.has(t.id)));
             if (existing) {
               resultId = existing.id;
               return { ...w, activeTabId: existing.id };
